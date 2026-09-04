@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><AssemblyName>AIMemoryAgent.Collector.OpenAI.Local</AssemblyName></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../AIMemoryAgent.Adapters.OpenAI.Local/AIMemoryAgent.Adapters.OpenAI.Local.csproj" />
+    <ProjectReference Include="../AIMemoryAgent.RawArchive/AIMemoryAgent.RawArchive.csproj" />
+  </ItemGroup>
+</Project>

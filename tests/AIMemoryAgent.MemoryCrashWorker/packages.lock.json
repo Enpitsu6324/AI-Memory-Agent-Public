@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net8.0": {
+      "aimemoryagent.canonical": {
+        "type": "Project"
+      },
+      "aimemoryagent.extraction": {
+        "type": "Project",
+        "dependencies": {
+          "AIMemoryAgent.Canonical": "[1.0.0, )",
+          "AIMemoryAgent.MemoryCore": "[1.0.0, )"
+        }
+      },
+      "aimemoryagent.memorycore": {
+        "type": "Project",
+        "dependencies": {
+          "AIMemoryAgent.Persistence": "[1.0.0, )"
+        }
+      },
+      "aimemoryagent.persistence": {
+        "type": "Project"
+      }
+    },
+    "net8.0/win-x64": {}
+  }
+}

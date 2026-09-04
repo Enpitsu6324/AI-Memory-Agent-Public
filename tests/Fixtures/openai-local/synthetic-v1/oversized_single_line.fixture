@@ -1,0 +1,1 @@
+Generate a JSONL line larger than the configured parser ceiling during the test. The fixture contains no real transcript.

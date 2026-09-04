@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/AIMemoryAgent.Adapters.OpenAI.Local/AIMemoryAgent.Adapters.OpenAI.Local.csproj" />
+    <ProjectReference Include="../../src/AIMemoryAgent.Collector.OpenAI.Local/AIMemoryAgent.Collector.OpenAI.Local.csproj" />
+    <ProjectReference Include="../../src/AIMemoryAgent.RawArchive/AIMemoryAgent.RawArchive.csproj" />
+    <ProjectReference Include="../AIMemoryAgent.CrashWorker/AIMemoryAgent.CrashWorker.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="../AIMemoryAgent.Testing/AIMemoryAgent.Testing.csproj" />
+  </ItemGroup>
+</Project>

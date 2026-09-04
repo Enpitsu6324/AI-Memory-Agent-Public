@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\AIMemoryAgent.Access\AIMemoryAgent.Access.csproj" />
+    <ProjectReference Include="..\..\src\AIMemoryAgent.Canonical\AIMemoryAgent.Canonical.csproj" />
+    <ProjectReference Include="..\..\src\AIMemoryAgent.SearchIndex\AIMemoryAgent.SearchIndex.csproj" />
+    <ProjectReference Include="..\..\src\AIMemoryAgent.Extraction\AIMemoryAgent.Extraction.csproj" />
+    <ProjectReference Include="..\..\src\AIMemoryAgent.MemoryCore\AIMemoryAgent.MemoryCore.csproj" />
+    <ProjectReference Include="..\..\src\AIMemoryAgent.Gateway\AIMemoryAgent.Gateway.csproj" />
+    <ProjectReference Include="..\AIMemoryAgent.Testing\AIMemoryAgent.Testing.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+</Project>

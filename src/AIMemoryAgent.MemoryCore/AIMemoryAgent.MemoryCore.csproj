@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><AssemblyName>AIMemoryAgent.MemoryCore</AssemblyName></PropertyGroup>
+  <ItemGroup><ProjectReference Include="../AIMemoryAgent.Persistence/AIMemoryAgent.Persistence.csproj" /></ItemGroup>
+</Project>

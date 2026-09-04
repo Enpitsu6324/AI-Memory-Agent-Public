@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><AssemblyName>AIMemoryAgent.Extraction</AssemblyName></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../AIMemoryAgent.Canonical/AIMemoryAgent.Canonical.csproj" />
+    <ProjectReference Include="../AIMemoryAgent.MemoryCore/AIMemoryAgent.MemoryCore.csproj" />
+  </ItemGroup>
+</Project>

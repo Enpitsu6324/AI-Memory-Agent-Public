@@ -1,0 +1,12 @@
+**/bin/
+**/obj/
+.vs/
+TestResults/
+*.user
+*.suo
+
+# Private local application data
+AI-Memory/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

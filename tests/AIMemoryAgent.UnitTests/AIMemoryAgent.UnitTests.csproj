@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/AIMemoryAgent.Adapters.OpenAI.Local/AIMemoryAgent.Adapters.OpenAI.Local.csproj" />
+    <ProjectReference Include="../AIMemoryAgent.Testing/AIMemoryAgent.Testing.csproj" />
+  </ItemGroup>
+  <ItemGroup><None Include="../Fixtures/**/*" Link="Fixtures/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
+</Project>

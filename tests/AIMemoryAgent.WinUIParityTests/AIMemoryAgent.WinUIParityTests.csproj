@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <AssemblyName>AIMemoryAgent.WinUIParityTests</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\AIMemoryAgent.Access\AIMemoryAgent.Access.csproj" />
+    <ProjectReference Include="..\..\src\AIMemoryAgent.Presentation\AIMemoryAgent.Presentation.csproj" />
+    <ProjectReference Include="..\AIMemoryAgent.Testing\AIMemoryAgent.Testing.csproj" />
+  </ItemGroup>
+</Project>

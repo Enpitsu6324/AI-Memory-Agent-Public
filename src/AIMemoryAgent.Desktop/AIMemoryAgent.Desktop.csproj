@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>AI记忆馆</AssemblyName>
+    <Version>0.5.0</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\AIMemoryAgent.Access\AIMemoryAgent.Access.csproj" />
+    <ProjectReference Include="..\AIMemoryAgent.Gateway\AIMemoryAgent.Gateway.csproj" />
+    <ProjectReference Include="..\AIMemoryAgent.Library\AIMemoryAgent.Library.csproj" />
+  </ItemGroup>
+</Project>

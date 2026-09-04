@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net8.0": {
+      "aimemoryagent.adapters.openai.local": {
+        "type": "Project"
+      },
+      "aimemoryagent.persistence": {
+        "type": "Project"
+      },
+      "aimemoryagent.rawarchive": {
+        "type": "Project",
+        "dependencies": {
+          "AIMemoryAgent.Persistence": "[1.0.0, )"
+        }
+      }
+    },
+    "net8.0/win-x64": {}
+  }
+}

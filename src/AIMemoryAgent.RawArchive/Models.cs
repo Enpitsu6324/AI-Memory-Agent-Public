@@ -88,7 +88,8 @@ public sealed record RawCollectionSummary(
     int GenerationChanges,
     long PeakWorkingSetBytes,
     IReadOnlyList<RawCollectionResult> Files,
-    IReadOnlyList<string> UnresolvedGaps);
+    IReadOnlyList<string> UnresolvedGaps,
+    int InternalSessionsSkipped = 0);
 
 public enum CommitBoundary
 {

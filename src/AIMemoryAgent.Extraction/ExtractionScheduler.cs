@@ -169,10 +169,13 @@ public sealed class ExtractionScheduler : IExtractionScheduler
                     var candidates=_extractor.Extract(input);
                     scanned++;
                     candidateCreated+=candidates.Count;
-                    if(candidates.Count==0) omitted++;
                     active.Token.ThrowIfCancellationRequested();
-                    var documents=_engine.RegisterCandidates(candidates);
-                    foreach(var document in documents) if(known.Add(document.MemoryId)) memoryUpdated++;
+                    if(candidates.Count==0) omitted++;
+                    else
+                    {
+                        var documents=_engine.RegisterCandidates(candidates);
+                        foreach(var document in documents) if(known.Add(document.MemoryId)) memoryUpdated++;
+                    }
                     _queue.Complete(work.WorkId); completed++;
                     if(progress is not null && progressBatchSize>0 && (completed+obsolete)%progressBatchSize==0)
                         progress(new ExtractionBatchResult(pendingBefore,eligible,leased,scanned,candidateCreated,memoryUpdated,omitted,failed,completed,_queue.OutstandingCount,null,obsolete,failureDetail));

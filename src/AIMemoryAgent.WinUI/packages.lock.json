@@ -191,6 +191,11 @@
         "resolved": "9.0.0",
         "contentHash": "hyJB4UlpAi19Xr9AXzu2NuagKC4lPfHObNMEAA0HmqFz2rX7wKgzeYzO/jM/eBHDhnUGFFEjk5cOoJaxqg5J4A=="
       },
+      "System.Security.Cryptography.ProtectedData": {
+        "type": "Transitive",
+        "resolved": "8.0.0",
+        "contentHash": "+TUFINV2q2ifyXauQXRwy4CiBhqvDEDZeVJU7qfxya4aRYOKzVBpN+4acx25VcPB9ywUN6C0n8drWl110PhZEg=="
+      },
       "aimemoryagent.access": {
         "type": "Project"
       },
@@ -198,6 +203,13 @@
         "type": "Project"
       },
       "aimemoryagent.adapters.openai.raw": {
+        "type": "Project",
+        "dependencies": {
+          "AIMemoryAgent.Canonical": "[1.0.0, )",
+          "AIMemoryAgent.RawArchive": "[1.0.0, )"
+        }
+      },
+      "aimemoryagent.adapters.webexport.raw": {
         "type": "Project",
         "dependencies": {
           "AIMemoryAgent.Canonical": "[1.0.0, )",
@@ -214,6 +226,12 @@
           "AIMemoryAgent.RawArchive": "[1.0.0, )"
         }
       },
+      "aimemoryagent.collector.webexport.local": {
+        "type": "Project",
+        "dependencies": {
+          "AIMemoryAgent.RawArchive": "[1.0.0, )"
+        }
+      },
       "aimemoryagent.extraction": {
         "type": "Project",
         "dependencies": {
@@ -227,12 +245,15 @@
           "AIMemoryAgent.Access": "[1.0.0, )",
           "AIMemoryAgent.Adapters.OpenAI.Local": "[1.0.0, )",
           "AIMemoryAgent.Adapters.OpenAI.Raw": "[1.0.0, )",
+          "AIMemoryAgent.Adapters.WebExport.Raw": "[1.0.0, )",
           "AIMemoryAgent.Canonical": "[1.0.0, )",
           "AIMemoryAgent.Collector.OpenAI.Local": "[1.0.0, )",
+          "AIMemoryAgent.Collector.WebExport.Local": "[1.0.0, )",
           "AIMemoryAgent.Extraction": "[1.0.0, )",
           "AIMemoryAgent.MemoryCore": "[1.0.0, )",
           "AIMemoryAgent.RawArchive": "[1.0.0, )",
-          "AIMemoryAgent.SearchIndex": "[1.0.0, )"
+          "AIMemoryAgent.SearchIndex": "[1.0.0, )",
+          "System.Security.Cryptography.ProtectedData": "[8.0.0, )"
         }
       },
       "aimemoryagent.memorycore": {
@@ -261,6 +282,7 @@
         "dependencies": {
           "AIMemoryAgent.Access": "[1.0.0, )",
           "AIMemoryAgent.Canonical": "[1.0.0, )",
+          "AIMemoryAgent.MemoryCore": "[1.0.0, )",
           "Microsoft.Data.Sqlite": "[10.0.11, )"
         }
       }

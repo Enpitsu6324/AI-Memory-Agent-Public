@@ -1,12 +1,80 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using AIMemoryAgent.Adapters.OpenAI.Local;
 using AIMemoryAgent.Collector.OpenAI.Local;
 using AIMemoryAgent.RawArchive;
 using AIMemoryAgent.Testing;
 
 var suite = new TestSuite("Integration");
+
+suite.Add("ApprovalReviewRolloutsSkipRawAndOrdinaryRolloutKeepsAllBytes", () =>
+{
+    var ordinary = SessionMeta("ordinary", new { subagent = new { other = "guardian-helper" } })
+        + UserEvent("普通合成请求。")
+        + UserEvent(ApprovalRequestHistory() + new string('o', CodexRolloutHead.MaximumBytes));
+    using var fixture = RawFixture.Create(Encoding.UTF8.GetBytes(ordinary));
+    var active = Path.GetDirectoryName(fixture.Source)!;
+    var archived = Directory.CreateDirectory(Path.Combine(fixture.CodexHome, "archived_sessions")).FullName;
+    var reviewPaths = new[] {
+        Path.Combine(active, "rollout-review-update.jsonl"),
+        Path.Combine(archived, "rollout-review-request.jsonl"),
+        Path.Combine(active, "rollout-review-meta.jsonl"),
+        Path.Combine(active, "rollout-review-meta-direct.jsonl"),
+        Path.Combine(active, "rollout-review-meta-tagged.jsonl")
+    };
+    File.WriteAllText(reviewPaths[0], SessionMeta("update", "unknown")
+        + UserEvent("<environment_context>合成环境</environment_context>")
+        + UserEvent("The following is the Codex agent history added since your last approval assessment.\n合成评审。"));
+    File.WriteAllText(reviewPaths[1], SessionMeta("request", "unknown") + UserEvent(ApprovalRequestHistory()));
+    File.WriteAllText(reviewPaths[2], SessionMeta("metadata", new { subagent = new { other = "guardian" } })
+        + UserEvent("合成消息，来源字段已经表明这场会话是审批评审。"));
+    File.WriteAllText(reviewPaths[3], SessionMeta("metadata-direct", new { subagent = "GuArDiAn" }));
+    File.WriteAllText(reviewPaths[4], SessionMeta("metadata-tagged", new { subagent = new { Guardian = new { } } }));
+    var before = reviewPaths.Append(fixture.Source).ToDictionary(path => path,
+        path => (Hash: Convert.ToHexString(Hash(path)), Mtime: File.GetLastWriteTimeUtc(path)));
+
+    var collector = fixture.Collector();
+    var progress = new List<(int Processed, int Total, int Skipped)>();
+    var result = collector.ReconcileAllWithProgress(fixture.CodexHome, (processed, total, skipped) => progress.Add((processed, total, skipped)));
+    Check.Equal(6, result.SourceFilesObserved);
+    Check.Equal(5, result.InternalSessionsSkipped);
+    Check.Equal(0, result.UnresolvedGaps.Count);
+    Check.Equal((6, 6, 5), progress.Last());
+    var collected = result.Files.Single();
+    Check.Equal(collector.CreateDescriptor(fixture.Source).PathTag, collected.PathTag);
+    AssertArchiveMatchesSource(fixture, collected);
+    var archive = new DurableRawCollector(fixture.Archive);
+    foreach (var path in reviewPaths) Check.True(archive.ReadCheckpoint(collector.CreateDescriptor(path).PathTag) is null);
+    foreach (var pair in before)
+        Check.Equal(pair.Value, (Convert.ToHexString(Hash(pair.Key)), File.GetLastWriteTimeUtc(pair.Key)));
+});
+
+suite.Add("ApprovalRolloutHeadReadsOneBoundedPrefix", () =>
+{
+    var eventText = "\n  " + ApprovalRequestHistory() + new string('x', 2 * CodexRolloutHead.MaximumBytes);
+    using var stream = new HeadReadStream(Encoding.UTF8.GetBytes(SessionMeta("large", "unknown") + UserEvent(eventText)));
+    Check.Equal(CodexRolloutKind.ApprovalReview, CodexRolloutHead.Classify(stream));
+    Check.Equal(1, stream.ReadCalls);
+    Check.Equal((long)CodexRolloutHead.MaximumBytes, stream.Position);
+    Check.True(stream.Position < stream.Length);
+});
+
+suite.Add("GrowingApprovalRolloutWaitsForFirstUserBeforeCommitting", () =>
+{
+    using var fixture = RawFixture.Create(Encoding.UTF8.GetBytes(SessionMeta("growing", "unknown")));
+    var collector = fixture.Collector();
+    var headerOnly = collector.ReconcileAll(fixture.CodexHome);
+    Check.Equal(0, headerOnly.Files.Count);
+    Check.Equal(0, headerOnly.InternalSessionsSkipped);
+    Check.Equal(0, headerOnly.UnresolvedGaps.Count);
+    File.AppendAllText(fixture.Source, UserEvent(ApprovalRequestHistory()));
+    var review = collector.ReconcileAll(fixture.CodexHome);
+    Check.Equal(0, review.Files.Count);
+    Check.Equal(1, review.InternalSessionsSkipped);
+    Check.Equal(0, new RawArchiveVerifier(fixture.Archive).CountManifests());
+});
 
 suite.Add("PhaseADoctorRemainsReadOnly", () =>
 {
@@ -228,6 +296,19 @@ suite.Add("ArchiveCannotBePlacedInsideOfficialSource", () =>
 
 return suite.Run();
 
+static string ApprovalRequestHistory() =>
+    "The following is the Codex agent history whose request action you are assessing.";
+
+static string SessionMeta(string id, object source) =>
+    JsonSerializer.Serialize(new { type = "session_meta", payload = new { id, source } }) + "\n";
+
+static string UserEvent(string text) =>
+    JsonSerializer.Serialize(new
+    {
+        type = "response_item",
+        payload = new { type = "message", role = "user", content = new[] { new { type = "input_text", text } } }
+    }) + "\n";
+
 static Process StartCrashWorker(CommitBoundary boundary, RawFixture fixture, string signal, int chunkBytes)
 {
     var repository = FindRepositoryRoot(AppContext.BaseDirectory);
@@ -322,6 +403,16 @@ static string FindRepositoryRoot(string start)
     }
 
     throw new DirectoryNotFoundException("Repository root not found.");
+}
+
+file sealed class HeadReadStream(byte[] bytes) : MemoryStream(bytes, writable: false)
+{
+    public int ReadCalls { get; private set; }
+    public override int Read(Span<byte> buffer)
+    {
+        ReadCalls++;
+        return base.Read(buffer);
+    }
 }
 
 file sealed class RawFixture : IDisposable

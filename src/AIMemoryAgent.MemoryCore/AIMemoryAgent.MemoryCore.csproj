@@ -1,4 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><AssemblyName>AIMemoryAgent.MemoryCore</AssemblyName></PropertyGroup>
   <ItemGroup><ProjectReference Include="../AIMemoryAgent.Persistence/AIMemoryAgent.Persistence.csproj" /></ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="AIMemoryAgent.PhaseDTests" />
+    <InternalsVisibleTo Include="AIMemoryAgent.PhaseETests" />
+  </ItemGroup>
 </Project>

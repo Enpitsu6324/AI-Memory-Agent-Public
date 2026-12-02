@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../AIMemoryAgent.Canonical/AIMemoryAgent.Canonical.csproj" />
+    <ProjectReference Include="../AIMemoryAgent.RawArchive/AIMemoryAgent.RawArchive.csproj" />
+  </ItemGroup>
+</Project>

@@ -22,7 +22,13 @@ public sealed class OpenAiRawCollector
         _observer = observer;
     }
 
-    public RawCollectionSummary ReconcileAll(string? explicitCodexHome = null)
+    public RawCollectionSummary ReconcileAll(string? explicitCodexHome = null, Action<int, int>? progress = null,
+        CancellationToken cancellationToken = default) =>
+        ReconcileAllWithProgress(explicitCodexHome, (processed, total, _) => progress?.Invoke(processed, total),
+            cancellationToken);
+
+    public RawCollectionSummary ReconcileAllWithProgress(string? explicitCodexHome, Action<int, int, int>? progress,
+        CancellationToken cancellationToken = default)
     {
         var home = new CodexHomeDiscovery().Discover(explicitCodexHome);
         EnsureArchiveOutsideSource(home.ResolvedPath);
@@ -31,13 +37,24 @@ public sealed class OpenAiRawCollector
         var collector = new DurableRawCollector(_archiveRoot, _chunkBytes, _observer);
         var results = new List<RawCollectionResult>(sources.Length);
         var gaps = new List<string>();
+        var internalSessionsSkipped = 0;
 
-        foreach (var source in sources)
+        progress?.Invoke(0, sources.Length, internalSessionsSkipped);
+        for (var index = 0; index < sources.Length; index++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            var source = sources[index];
             var descriptor = CreateDescriptor(source.FullPath);
             try
             {
-                results.Add(collector.CollectFile(descriptor));
+                var kind = CodexRolloutKind.Ordinary;
+                var result = collector.CollectFileIf(descriptor, input =>
+                {
+                    kind = CodexRolloutHead.Classify(input);
+                    return kind == CodexRolloutKind.Ordinary;
+                });
+                if (result is not null) results.Add(result);
+                if (kind == CodexRolloutKind.ApprovalReview) internalSessionsSkipped++;
             }
             catch (Exception exception) when (
                 exception is FileNotFoundException
@@ -45,6 +62,7 @@ public sealed class OpenAiRawCollector
             {
                 gaps.Add($"{descriptor.PathTag}:{exception.GetType().Name}");
             }
+            progress?.Invoke(index + 1, sources.Length, internalSessionsSkipped);
         }
 
         using var process = Process.GetCurrentProcess();
@@ -59,7 +77,8 @@ public sealed class OpenAiRawCollector
             results.Count(result => result.GenerationChanged),
             process.PeakWorkingSet64,
             results,
-            gaps);
+            gaps,
+            internalSessionsSkipped);
     }
 
     public RawCollectionResult ReconcileFile(string path)

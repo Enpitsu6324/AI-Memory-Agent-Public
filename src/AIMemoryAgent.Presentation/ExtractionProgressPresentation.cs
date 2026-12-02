@@ -27,26 +27,14 @@ public sealed class ManualProgressTracker
     private int _targetAtStart;
     private ManualRunProgressView? _stable;
 
-    public ManualProgressPresentation? Observe(ManualRunProgressView? snapshot, bool agentReady, DateTime utcNow)
+    public ManualProgressPresentation? Observe(ManualRunProgressView? snapshot, DateTime utcNow)
     {
-        lock (_gate) return ObserveCore(snapshot, agentReady, utcNow);
+        lock (_gate) return ObserveCore(snapshot, utcNow);
     }
 
-    private ManualProgressPresentation? ObserveCore(ManualRunProgressView? snapshot, bool agentReady, DateTime utcNow)
+    private ManualProgressPresentation? ObserveCore(ManualRunProgressView? snapshot, DateTime utcNow)
     {
-        if (!IsValid(snapshot))
-        {
-            if (_stable is null) return null;
-            if (_stable.IsActive && !agentReady)
-                _stable = _stable with
-                {
-                    StateZhCn = "连接中断，正在重新连接",
-                    CanStop = false,
-                    ConnectionInterrupted = true,
-                    IpcStateZhCn = "Agent IPC 不可用"
-                };
-            return Present(_stable, agentReady, utcNow);
-        }
+        if (!IsValid(snapshot)) return _stable is null ? null : Present(_stable, utcNow);
 
         if (!string.Equals(_runId, snapshot!.RunId, StringComparison.Ordinal))
         {
@@ -60,22 +48,22 @@ public sealed class ManualProgressTracker
             _stable = Stabilize(_stable!, snapshot, _targetAtStart);
         }
 
-        return Present(_stable!, agentReady, utcNow);
+        return Present(_stable!, utcNow);
     }
 
-    private ManualProgressPresentation Present(ManualRunProgressView snapshot, bool agentReady, DateTime utcNow)
+    private ManualProgressPresentation Present(ManualRunProgressView snapshot, DateTime utcNow)
     {
         var rolling = _rate.Observe(snapshot.DurableCompleted, utcNow);
         var elapsed = snapshot.StartedUtc is null ? snapshot.Elapsed :
             snapshot.IsActive ? utcNow - snapshot.StartedUtc.Value : snapshot.Elapsed;
         if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
         var average = elapsed.TotalSeconds <= 0 ? 0 : snapshot.DurableCompleted / elapsed.TotalSeconds;
-        var paused = !snapshot.IsActive || snapshot.ConnectionInterrupted || snapshot.IsStalled ||
-            snapshot.StateZhCn.Contains("停止", StringComparison.Ordinal) || snapshot.BlockedReason is not null || !agentReady;
+        var paused = !snapshot.IsActive ||
+            snapshot.StateZhCn.Contains("停止", StringComparison.Ordinal) || snapshot.BlockedReason is not null;
         var current = paused ? 0 : rolling;
         var remaining = Math.Max(0, _targetAtStart - snapshot.DurableCompleted);
         TimeSpan? eta = !paused && current >= 0.05 ? TimeSpan.FromSeconds(remaining / current) : null;
-        var reason = ProgressReason(snapshot, agentReady, current);
+        var reason = ProgressReason(snapshot, current);
         var rate = new ExtractionRatePresentation(current, average, eta,
             eta is null ? "暂无法估算" : FormatDuration(eta.Value), reason);
         var percentage = _targetAtStart <= 0 ? 0 : Math.Clamp(snapshot.DurableCompleted * 100d / _targetAtStart, 0, 100);
@@ -100,10 +88,8 @@ public sealed class ManualProgressTracker
         LastProgressAt = Later(current.LastProgressAt, next.LastProgressAt)
     };
 
-    private static string? ProgressReason(ManualRunProgressView snapshot, bool agentReady, double current)
+    private static string? ProgressReason(ManualRunProgressView snapshot, double current)
     {
-        if (!agentReady || snapshot.ConnectionInterrupted) return "连接中断，已保留最后一次耐久进度";
-        if (snapshot.IsStalled) return "进度停滞，正在等待安全恢复";
         if (snapshot.StateZhCn.Contains("停止", StringComparison.Ordinal)) return "任务正在安全停止";
         if (snapshot.BlockedReason is not null) return $"当前受阻；技术代码：{snapshot.BlockedReason}";
         if (!snapshot.IsActive) return "本轮任务已结束";
@@ -134,12 +120,12 @@ public sealed class AutoProgressTracker
     private string? _cycleId;
     private AutoExtractionProgressView? _stable;
 
-    public AutoProgressPresentation Observe(AutoExtractionProgressView? snapshot, int currentPending, bool agentReady, DateTime utcNow)
+    public AutoProgressPresentation Observe(AutoExtractionProgressView? snapshot, int currentPending, DateTime utcNow)
     {
-        lock (_gate) return ObserveCore(snapshot, currentPending, agentReady, utcNow);
+        lock (_gate) return ObserveCore(snapshot, currentPending, utcNow);
     }
 
-    private AutoProgressPresentation ObserveCore(AutoExtractionProgressView? snapshot, int currentPending, bool agentReady, DateTime utcNow)
+    private AutoProgressPresentation ObserveCore(AutoExtractionProgressView? snapshot, int currentPending, DateTime utcNow)
     {
         if (snapshot is not null && !string.IsNullOrWhiteSpace(snapshot.CycleId))
         {
@@ -158,16 +144,15 @@ public sealed class AutoProgressTracker
         if (_stable is null)
             return new AutoProgressPresentation(null, currentPending,
                 new ExtractionRatePresentation(0, 0, null, "不适用",
-                    agentReady ? "尚无自动整理 cycle 记录" : "后台 Agent 未运行或 IPC 不可用"));
+                    "尚无自动整理记录"));
 
         var rolling = _rate.Observe(_stable.DurableCompleted, utcNow);
         var elapsed = _stable.IsActive ? utcNow - _stable.StartedUtc : _stable.Elapsed;
         if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
         var average = elapsed.TotalSeconds <= 0 ? 0 : _stable.DurableCompleted / elapsed.TotalSeconds;
-        var current = _stable.IsActive && agentReady && !_stable.ConnectionInterrupted && _stable.BlockedReason is null
+        var current = _stable.IsActive && _stable.BlockedReason is null
             ? rolling : 0;
-        var reason = !agentReady || _stable.ConnectionInterrupted ? "连接中断，已保留最后一次 Auto cycle 进度"
-            : _stable.BlockedReason is not null ? $"自动整理已暂停；技术代码：{_stable.BlockedReason}"
+        var reason = _stable.BlockedReason is not null ? $"自动整理已暂停；技术代码：{_stable.BlockedReason}"
             : !_stable.IsActive ? "本轮自动整理已结束"
             : current <= 0 ? "等待下一次耐久批次提交"
             : null;

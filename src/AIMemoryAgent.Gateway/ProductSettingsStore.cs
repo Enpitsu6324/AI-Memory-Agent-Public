@@ -1,7 +1,9 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AIMemoryAgent.Access;
+using AIMemoryAgent.MemoryCore;
 
 namespace AIMemoryAgent.Gateway;
 
@@ -12,6 +14,7 @@ internal sealed class ProductSettingsStore
     private readonly string _path;
     private readonly string _dataRoot;
     private string? _lastWarningZhCn;
+    internal string? DefaultWebExportDirectoryOverride { get; set; }
 
     public ProductSettingsStore(string path, string dataRoot)
     {
@@ -47,12 +50,18 @@ internal sealed class ProductSettingsStore
                     _lastWarningZhCn = null;
                     return Validate(Migrate(envelope.Settings));
                 }
-                if (schema != ProductSettingsDefaults.CurrentSchemaVersion) throw new InvalidDataException();
+                if (schema is not (3 or 4 or 5 or 6 or ProductSettingsDefaults.CurrentSchemaVersion)) throw new InvalidDataException();
                 var current = JsonSerializer.Deserialize<SettingsEnvelope>(json, Json) ?? throw new InvalidDataException();
                 var currentSerialized = JsonSerializer.Serialize(current.Settings, Json);
                 if (current.ContentHash != Hash(currentSerialized)) throw new InvalidDataException();
                 _lastWarningZhCn = null;
-                return Validate(current.Settings);
+                return Validate(schema < ProductSettingsDefaults.CurrentSchemaVersion
+                    ? current.Settings with
+                    {
+                        SchemaVersion = ProductSettingsDefaults.CurrentSchemaVersion,
+                        WebExportDirectory = schema == 3 ? DefaultWebExportDirectory() : current.Settings.WebExportDirectory
+                    }
+                    : current.Settings);
             }
             catch (Exception exception) when (exception is JsonException or IOException or InvalidDataException or KeyNotFoundException)
             {
@@ -80,7 +89,8 @@ internal sealed class ProductSettingsStore
 
     private ProductSettings Defaults() => new(
         ProductSettingsDefaults.CurrentSchemaVersion, _dataRoot, false, ExtractionPolicyMode.LightLoad, 25, 15,
-        ProductSettingsDefaults.HeavyProcessNames.ToArray(), ExtractionIntensity.Balanced, 5, 35, 55, 30, 10, 2, 85, true, 250, 5);
+        ProductSettingsDefaults.HeavyProcessNames.ToArray(), ExtractionIntensity.Balanced, 5, 35, 55, 30, 10, 2, 85, true, 250, 5,
+        DefaultWebExportDirectory(), true, Path.Combine(_dataRoot, "vault"), new ModelExtractionOptions());
 
     private ProductSettings Migrate(LegacyProductSettings legacy) => Defaults() with
     {
@@ -112,31 +122,90 @@ internal sealed class ProductSettingsStore
         legacy.MaximumMemoryPressurePercent,
         legacy.DetectHeavyProcesses,
         legacy.ManualRunItemBudget,
-        Math.Clamp(Math.Min(5, legacy.ExtractionBatchSize), 1, 25));
+        Math.Clamp(Math.Min(5, legacy.ExtractionBatchSize), 1, 25),
+        DefaultWebExportDirectory());
 
     private static ExtractionPolicyMode MigratePolicy(ExtractionPolicyMode legacy) =>
         legacy == ExtractionPolicyMode.ManualOnly ? ExtractionPolicyMode.ManualOnly : ExtractionPolicyMode.LightLoad;
 
     private ProductSettings Validate(ProductSettings settings)
     {
-        if (settings.SchemaVersion != ProductSettingsDefaults.CurrentSchemaVersion || Path.GetFullPath(settings.DataRoot) != _dataRoot)
+        if (settings.SchemaVersion != ProductSettingsDefaults.CurrentSchemaVersion || string.IsNullOrWhiteSpace(settings.DataRoot) ||
+            Path.GetFullPath(settings.DataRoot) != _dataRoot)
             throw new ProductGatewayException("SETTINGS_DATA_ROOT_INVALID", "数据目录不能在当前窗口中更改。");
+        if (!Enum.IsDefined(settings.ExtractionPolicy) || !Enum.IsDefined(settings.ExtractionIntensity))
+            throw new ProductGatewayException("SETTINGS_MODE_INVALID", "自动整理模式或强度无法识别。");
         if (settings.ExtractionBatchSize is < 1 or > 100 || settings.ActiveUserBatchSize is < 1 or > 25 || settings.ActiveUserBatchSize > settings.ExtractionBatchSize ||
             settings.ExtractionPauseSeconds is < 5 or > 3600 || settings.ManualRunItemBudget is < 25 or > 100000)
             throw new ProductGatewayException("SETTINGS_RANGE_INVALID", "活跃/空闲批次、手动预算或批次间隔超出允许范围；活跃批次不能大于空闲批次。");
         if (settings.UserIdleMinutes is < 0 or > 240 || settings.CpuStartThresholdPercent is < 1 or > 95 ||
             settings.CpuPauseThresholdPercent is < 2 or > 100 || settings.CpuPauseThresholdPercent <= settings.CpuStartThresholdPercent ||
             settings.StartConditionDurationSeconds is < 0 or > 3600 || settings.PauseConditionDurationSeconds is < 0 or > 3600 ||
-            settings.MinimumAvailableMemoryGb is < 0.25 or > 1024 || settings.MaximumMemoryPressurePercent is < 10 or > 99)
+            !double.IsFinite(settings.MinimumAvailableMemoryGb) || settings.MinimumAvailableMemoryGb is < 0.25 or > 1024 ||
+            settings.MaximumMemoryPressurePercent is < 10 or > 99)
             throw new ProductGatewayException("SETTINGS_IDLE_POLICY_INVALID", "系统空闲策略超出允许范围；CPU 暂停阈值必须高于开始阈值。");
         var names = (settings.HeavyProcessNames ?? Array.Empty<string>())
-            .Select(name => Path.GetFileNameWithoutExtension(name.Trim()))
+            .Select(name => Path.GetFileNameWithoutExtension(name?.Trim() ?? ""))
             .Where(name => name.Length is > 0 and <= 128)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Take(64)
             .ToArray();
-        return settings with { DataRoot = _dataRoot, HeavyProcessNames = names };
+        string vaultRoot;
+        try { vaultRoot = VaultPaths.Resolve(_dataRoot, settings.VaultRoot); }
+        catch (ArgumentException exception)
+        {
+            throw new ProductGatewayException("VAULT_ROOT_INVALID", "记忆库需与 Raw、Canonical、索引及旧记忆目录分开。", exception);
+        }
+        return settings with
+        {
+            DataRoot = _dataRoot,
+            HeavyProcessNames = names,
+            WebExportDirectory = Environment.ExpandEnvironmentVariables(settings.WebExportDirectory?.Trim() ?? ""),
+            CloseToTray = settings.CloseToTray ?? true,
+            VaultRoot = vaultRoot,
+            ModelExtraction = ValidateModelOptions(settings.ModelExtraction ?? new())
+        };
     }
+
+    internal static ModelExtractionOptions ValidateModelOptions(ModelExtractionOptions options)
+    {
+        var cloudModel = options.OpenAiModel?.Trim() ?? "";
+        var localModel = options.LocalModel?.Trim() ?? "";
+        var address = options.LocalAddress?.Trim() ?? "";
+        var prices = options.EffectivePrices;
+        if (!Enum.IsDefined(options.Provider) || !Enum.IsDefined(options.AtLimit)
+            || options.ReasoningEffort is not ("low" or "medium" or "high" or "xhigh" or "max" or "none")
+            || cloudModel.Length is < 1 or > 200 || localModel.Length > 200
+            || !Uri.TryCreate(address, UriKind.Absolute, out var local) || !local.IsLoopback
+            || local.Scheme is not ("http" or "https") || local.UserInfo.Length != 0
+            || options.OpenAiSegmentTokens is < 2048 or > 1_000_000 || options.LocalSegmentTokens is < 2048 or > 1_000_000
+            || options.MaximumOutputTokens is < 128 or > 128_000 || options.MonthlyLimit is < 0 or > 100
+            || prices.Input <= 0 || prices.Cached < 0 || prices.Output <= 0 || prices.LongInput <= 0
+            || prices.LongCached < 0 || prices.LongOutput <= 0
+            || new[] { prices.Input, prices.Cached, prices.Output, prices.LongInput, prices.LongCached, prices.LongOutput }.Any(price => price > 10000))
+            throw new ProductGatewayException("MODEL_SETTINGS_INVALID", "请检查模型、推理强度、本机地址、分段上限、价格和月度预算。");
+        return options with { OpenAiModel = cloudModel, LocalModel = localModel, LocalAddress = address };
+    }
+
+    private string DefaultWebExportDirectory()
+    {
+        if (DefaultWebExportDirectoryOverride is not null) return DefaultWebExportDirectoryOverride;
+        if (_path.Equals(Path.Combine(_dataRoot, "settings-v1.json"), StringComparison.OrdinalIgnoreCase))
+            return "";
+
+        var downloadsId = new Guid("374DE290-123F-4565-9164-39C4925E467B");
+        const uint dontVerify = 0x4000;
+        var result = SHGetKnownFolderPath(in downloadsId, dontVerify, IntPtr.Zero, out var pointer);
+        try
+        {
+            var downloads = result == 0 ? Marshal.PtrToStringUni(pointer) : null;
+            return string.IsNullOrEmpty(downloads) ? "" : Path.Combine(downloads, "AI_Chats");
+        }
+        finally { Marshal.FreeCoTaskMem(pointer); }
+    }
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern int SHGetKnownFolderPath(in Guid folderId, uint flags, IntPtr token, out IntPtr path);
 
     private static string Hash(string value) => "sha256:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
     private sealed record SettingsEnvelope(int SchemaVersion, ProductSettings Settings, string ContentHash);

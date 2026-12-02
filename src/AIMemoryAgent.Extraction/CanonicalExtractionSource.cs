@@ -10,12 +10,14 @@ public sealed class CanonicalExtractionSource : ICanonicalExtractionSource
     private readonly string _root;
     private readonly string _conversations;
     private readonly IPendingExtractionQueue _queue;
+    private readonly Func<string, string> _sourceLabel;
 
-    public CanonicalExtractionSource(string canonicalRoot, IPendingExtractionQueue queue)
+    public CanonicalExtractionSource(string canonicalRoot, IPendingExtractionQueue queue, Func<string, string>? sourceLabel = null)
     {
         _root = Path.GetFullPath(canonicalRoot);
         _conversations = Path.Combine(_root, "conversations");
         _queue = queue;
+        _sourceLabel = sourceLabel ?? (key => key);
     }
 
     public int Reconcile()
@@ -35,7 +37,9 @@ public sealed class CanonicalExtractionSource : ICanonicalExtractionSource
                     "Canonical conversation integrity check failed.");
             }
 
-            var projectKey = ReadValue(Path.Combine(conversationDirectory, "conversation.md"), "Project-Key") ?? "none";
+            var metadata = ReadConversationValues(conversationDirectory);
+            if (metadata.GetValueOrDefault("Coverage") == CanonicalConversation.InternalCoverage) continue;
+            var projectKey = metadata.GetValueOrDefault("Project-Key") ?? "none";
             foreach (var messagePath in Directory.EnumerateFiles(
                          Path.Combine(conversationDirectory, "messages"), "*.md", SearchOption.TopDirectoryOnly)
                      .Order(StringComparer.Ordinal))
@@ -121,7 +125,76 @@ public sealed class CanonicalExtractionSource : ICanonicalExtractionSource
             work.ProjectKey,
             work.SourceHash,
             work.RawRefs,
-            parsed.Body);
+            parsed.Body,
+            ReadSourceContext(conversationDirectory, parsed.Body, _sourceLabel));
+    }
+
+    public IReadOnlyList<ModelConversationInfo> ListModelConversations()
+    {
+        if (!Directory.Exists(_conversations)) return [];
+        using var corpusLock = CanonicalCorpusLock.AcquireRead(_root);
+        return Directory.EnumerateDirectories(_conversations, "conv_*")
+            .Select(ReadModelInfo).OfType<ModelConversationInfo>().OrderByDescending(info => info.LastSeenUtc)
+            .ThenBy(info => info.Id, StringComparer.Ordinal).ToArray();
+    }
+
+    public ModelConversation ReadModelConversation(string conversationId)
+    {
+        using var corpusLock = CanonicalCorpusLock.AcquireRead(_root);
+        var directory = Path.Combine(_conversations, "conv_" + Hex(conversationId)[..24]);
+        if (!new CanonicalIntegrityVerifier().VerifyConversation(directory).Passed)
+            throw new ExtractionSourceException("EXTRACTION_CANONICAL_INTEGRITY_FAILED", "标准对话完整性校验失败。");
+        var info = ReadModelInfo(directory) ?? throw new ExtractionSourceException(
+            "EXTRACTION_INTERNAL_CONVERSATION", "内部编排对话不参与记忆提炼。");
+        if (info.Id != conversationId) throw new InvalidDataException("标准对话标识不一致。");
+        var messages = Directory.EnumerateFiles(Path.Combine(directory, "messages"), "*.md")
+            .Select(ParseMessage).OrderBy(message => message.Sequence).Select(message =>
+                new ModelMessage(message.Role, message.TimestampUtc, message.Body,
+                    new MemorySourceReference(message.ConversationId, message.MessageId, message.SourceHash, message.RawRefs))).ToArray();
+        var first = messages.FirstOrDefault(message => message.Role == "user");
+        var titleLine = first?.Body.Split('\n').FirstOrDefault(line => !string.IsNullOrWhiteSpace(line)) ?? "";
+        var title = string.Concat(titleLine.Trim().EnumerateRunes().Take(80));
+        return new ModelConversation(info, new MemorySourceContext(info.Source, _sourceLabel(info.Source), title, ""), messages);
+    }
+
+    private static ModelConversationInfo? ReadModelInfo(string directory)
+    {
+        var values = ReadConversationValues(directory);
+        if (values.GetValueOrDefault("Coverage") == CanonicalConversation.InternalCoverage) return null;
+        if (!DateTimeOffset.TryParse(Required(values, "Last-Seen-UTC"), out var last))
+            throw new InvalidDataException("标准对话时间无效。");
+        return new ModelConversationInfo(Required(values, "Conversation-ID"),
+            values.GetValueOrDefault("Project-Key") ?? "none", Required(values, "Source"), last.UtcDateTime);
+    }
+
+    private static Dictionary<string, string> ReadConversationValues(string directory) =>
+        ParseValues(File.ReadAllText(Path.Combine(directory, "conversation.md"), new UTF8Encoding(false, true)));
+
+    internal static MemorySourceContext FindSourceContext(string canonicalRoot, MemorySourceReference reference, Func<string, string> sourceLabel)
+    {
+        var directory = Path.Combine(canonicalRoot, "conversations", "conv_" + Hex(reference.ConversationId)[..24]);
+        if (!Directory.Exists(directory) || !new CanonicalIntegrityVerifier().VerifyConversation(directory).Passed)
+            return MemorySourceContext.Unknown;
+        foreach (var path in Directory.EnumerateFiles(Path.Combine(directory, "messages"), "*.md"))
+        {
+            var message = ParseMessage(path);
+            if (message.ConversationId == reference.ConversationId && message.MessageId == reference.MessageId
+                && message.SourceHash == reference.SourceHash)
+                return ReadSourceContext(directory, message.Body, sourceLabel);
+        }
+        return MemorySourceContext.Unknown;
+    }
+
+    private static MemorySourceContext ReadSourceContext(string directory, string body, Func<string, string> sourceLabel)
+    {
+        var source = ReadValue(Path.Combine(directory, "conversation.md"), "Source") ?? "unknown";
+        var firstUser = Directory.EnumerateFiles(Path.Combine(directory, "messages"), "*_user.md")
+            .Order(StringComparer.Ordinal).FirstOrDefault();
+        var firstLine = firstUser is null ? "" : ParseMessage(firstUser).Body.Split('\n')
+            .FirstOrDefault(line => !string.IsNullOrWhiteSpace(line)) ?? "";
+        var title = string.Concat(firstLine.Trim().EnumerateRunes().Take(80));
+        var excerpt = string.Concat(body.Trim().EnumerateRunes().Take(200));
+        return new MemorySourceContext(source, sourceLabel(source), title, excerpt);
     }
 
     private static ParsedMessage ParseMessage(string path)

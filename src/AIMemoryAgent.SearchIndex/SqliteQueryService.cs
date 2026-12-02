@@ -1,12 +1,73 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.RegularExpressions;
 using AIMemoryAgent.Access;
+using AIMemoryAgent.Canonical;
 using Microsoft.Data.Sqlite;
 
 namespace AIMemoryAgent.SearchIndex;
 
 public sealed partial class SqliteSearchIndexService
 {
+    public async ValueTask<IReadOnlyList<string>> GetIndexedConversationSourcesAsync(CancellationToken cancellationToken = default)
+    {
+        if (!File.Exists(_indexPath)) return [];
+        try
+        {
+            await using var connection = OpenConnection(_indexPath, readOnly: true);
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var command = connection.CreateCommand();
+            command.CommandText = "SELECT DISTINCT source FROM documents WHERE record_origin='canonical';";
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            var sources = new List<string>();
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) sources.Add(reader.GetString(0));
+            return sources;
+        }
+        catch (SqliteException) { return []; }
+    }
+
+    public async ValueTask<IReadOnlyList<string>> RecallMemoryIdsAsync(string text, CancellationToken cancellationToken = default)
+    {
+        if (!File.Exists(_indexPath)) return [];
+        var terms = Regex.Matches(text.ToUpperInvariant(), @"[\p{L}\p{Nd}]+")
+            .SelectMany(match =>
+            {
+                var runes = match.Value.EnumerateRunes().ToArray();
+                if (runes.Length < 3) return [];
+                if (runes.All(rune => rune.IsAscii)) return new[] { match.Value };
+                return Enumerable.Range(0, runes.Length - 2)
+                    .Select(index => string.Concat(runes[index], runes[index + 1], runes[index + 2]));
+            })
+            .Distinct(StringComparer.Ordinal).Take(48).Select(FtsQuote).ToArray();
+        await using var connection = OpenConnection(_indexPath, readOnly: true);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await ConfigureReadAsync(connection, cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        var found = new List<string>();
+        if (terms.Length > 0)
+        {
+            command.CommandText = """
+                SELECT d.memory_id FROM documents_fts
+                JOIN documents d ON d.id = documents_fts.document_id
+                WHERE documents_fts MATCH $match AND d.record_origin='memory'
+                    AND d.memory_status IN ('active','candidate')
+                ORDER BY bm25(documents_fts), CASE d.memory_status WHEN 'active' THEN 0 ELSE 1 END, d.id
+                LIMIT 35;
+                """;
+            Add(command, "$match", string.Join(" OR ", terms));
+            await using var matches = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await matches.ReadAsync(cancellationToken).ConfigureAwait(false)) found.Add(matches.GetString(0));
+        }
+        command.Parameters.Clear();
+        command.CommandText = """
+            SELECT memory_id FROM documents WHERE record_origin='memory' AND memory_status='rejected'
+            ORDER BY updated_utc DESC,id LIMIT 5;
+            """;
+        await using var rejected = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await rejected.ReadAsync(cancellationToken).ConfigureAwait(false)) found.Add(rejected.GetString(0));
+        return found;
+    }
+
     public async ValueTask<SearchResponse> SearchAsync(SearchRequest request, CancellationToken cancellationToken = default)
     {
         ValidateRequest(request);
@@ -22,6 +83,7 @@ public sealed partial class SqliteSearchIndexService
             await using var connection = OpenConnection(_indexPath, readOnly: true);
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             await ConfigureReadAsync(connection, cancellationToken).ConfigureAwait(false);
+            connection.CreateFunction<string, string>("source_key", SourceLabels.CanonicalKey, isDeterministic: true);
             var plan = BuildQueryPlan(request);
             var total = await QueryTotalAsync(connection, plan, cancellationToken).ConfigureAwait(false);
             var hits = await QueryHitsAsync(connection, plan, request, cancellationToken).ConfigureAwait(false);
@@ -63,7 +125,7 @@ public sealed partial class SqliteSearchIndexService
         if (!await metadataReader.ReadAsync(cancellationToken).ConfigureAwait(false) || metadataReader.GetInt32(6) == 0)
             throw new SearchIndexException("CONVERSATION_NOT_FOUND", "未找到这段对话，索引可能需要更新。");
         var title = metadataReader.GetString(0);
-        var source = metadataReader.GetString(1);
+        var source = SourceLabels.CanonicalKey(metadataReader.GetString(1));
         var project = metadataReader.GetString(2);
         var first = FromUnixRequired(metadataReader.GetInt64(3));
         var last = FromUnixRequired(metadataReader.GetInt64(4));
@@ -103,11 +165,22 @@ public sealed partial class SqliteSearchIndexService
             {
                 var messageId = reader.GetString(0);
                 var body = reader.GetString(4);
+                var sourceHash = reader.IsDBNull(5) ? string.Empty : reader.GetString(5);
+                var focused = string.Equals(messageId, request.FocusMessageId, StringComparison.Ordinal);
+                ConversationBlockHighlight? highlight = null;
+                if (focused && request.FocusBlock is { Number: > 0 } anchor && anchor.SourceHash == sourceHash)
+                {
+                    var blocks = ConversationTextBlocks.Find(body);
+                    if (anchor.Number <= blocks.Count)
+                    {
+                        var block = blocks[anchor.Number - 1];
+                        highlight = new ConversationBlockHighlight(block.Start, block.Length);
+                    }
+                }
                 messages.Add(new ConversationMessageView(
                     messageId, reader.GetInt32(1), (LibraryRole)reader.GetInt32(2), FromUnixRequired(reader.GetInt64(3)), body,
-                    string.Equals(messageId, request.FocusMessageId, StringComparison.Ordinal),
-                    IsTextMatch(body, request.Query, request.SearchMode),
-                    reader.IsDBNull(5) ? string.Empty : reader.GetString(5), SplitUnitSeparator(reader.GetString(6))));
+                    focused, IsTextMatch(body, request.Query, request.SearchMode),
+                    sourceHash, SplitUnitSeparator(reader.GetString(6)), highlight));
             }
         }
 
@@ -170,19 +243,41 @@ public sealed partial class SqliteSearchIndexService
         await ConfigureReadAsync(connection, cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         command.CommandText = """
-            SELECT id,content_type,title,occurred_utc,source,project,memory_status,body,conversation_id,message_id,memory_id,source_hash,raw_references
-            FROM documents WHERE id=$id LIMIT 1;
+            SELECT id,content_type,title,occurred_utc,source,project,memory_status,body,conversation_id,message_id,memory_id,source_hash,raw_references,
+                (SELECT message.source_hash FROM documents AS message
+                 WHERE message.id='conversation:' || record.message_id AND message.conversation_id=record.conversation_id)
+            FROM documents AS record WHERE id=$id LIMIT 1;
             """;
         Add(command, "$id", request.DocumentId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             throw new SearchIndexException("RECORD_NOT_FOUND", "未找到这条馆藏记录，索引可能需要更新。");
-        return new LibraryRecordView(
+        var record = new LibraryRecordView(
             reader.GetString(0), (LibraryContentType)reader.GetInt32(1), reader.GetString(2), FromUnixRequired(reader.GetInt64(3)),
-            reader.GetString(4), reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6), reader.GetString(7),
+            SourceLabels.CanonicalKey(reader.GetString(4)), reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6), reader.GetString(7),
             reader.IsDBNull(8) ? null : reader.GetString(8), reader.IsDBNull(9) ? null : reader.GetString(9),
             reader.IsDBNull(10) ? null : reader.GetString(10), reader.IsDBNull(11) ? string.Empty : reader.GetString(11),
             SplitUnitSeparator(reader.GetString(12)));
+        if (record.MemoryId is null || _scanner.ReadMemory(record.MemoryId) is not { } memory) return record;
+        var source = memory.Current.Source;
+        var focusSourceHash = reader.IsDBNull(13) ? null : reader.GetString(13);
+        var block = memory.Current.Evidence.Concat(memory.Evidence).FirstOrDefault(evidence => evidence.BlockNumber.HasValue
+            && evidence.ConversationId == record.ConversationId && evidence.MessageId == record.FocusMessageId
+            && evidence.SourceHash == focusSourceHash);
+        return record with
+        {
+            Body = memory.Current.Statement,
+            MemoryStatus = memory.Current.Status.ToString().ToLowerInvariant(),
+            OccurredUtc = memory.Current.CreatedUtc,
+            SourceHash = memory.Current.ContentHash,
+            FocusBlock = block?.BlockNumber is int number ? new ConversationBlockAnchor(number, block.SourceHash) : null,
+            VaultSource = new VaultSourceView(source.Source == "unknown" && record.Source != "unknown"
+                ? SourceLabels.DisplayName(record.Source) : source.Label, source.Title, source.Excerpt,
+                memory.Evidence.Length > 0 && record.ConversationId is null),
+            ConflictChoices = memory.HasConflict ? memory.ManualHeads.Select(item =>
+                new MemoryConflictChoice(item.ContentHash, item.Statement, item.Status.ToString().ToLowerInvariant(),
+                    item.CreatedUtc, item.MachineId)).ToArray() : []
+        };
     }
 
     private void EnsureIndexFileExists()
@@ -239,7 +334,7 @@ public sealed partial class SqliteSearchIndexService
         }
 
         AddSetFilter(where, parameters, "d.content_type", "$type", request.ContentTypes.Select(value => (object)(int)value));
-        AddSetFilter(where, parameters, "d.source", "$source", request.Sources.Cast<object>());
+        AddSetFilter(where, parameters, "source_key(d.source)", "$source", request.Sources.Select(SourceLabels.CanonicalKey));
         AddSetFilter(where, parameters, "d.project", "$project", request.Projects.Cast<object>());
         AddSetFilter(where, parameters, "d.role", "$role", request.Roles.Select(value => (object)(int)value));
         AddSetFilter(where, parameters, "d.memory_status", "$status", request.MemoryStatuses.Cast<object>());
@@ -301,7 +396,7 @@ public sealed partial class SqliteSearchIndexService
         };
         await using var command = connection.CreateCommand();
         command.CommandText = plan.Cte + $"""
-             SELECT id,content_type,title,occurred_utc,source,project,role,memory_status,body,relevance_score,
+             SELECT id,content_type,title,occurred_utc,source_key(source),project,role,memory_status,body,relevance_score,
                     conversation_id,message_id,memory_id
              FROM matched
              ORDER BY {order}
@@ -339,7 +434,9 @@ public sealed partial class SqliteSearchIndexService
         SearchRequest request,
         CancellationToken cancellationToken)
     {
-        var sources = await FacetAsync(connection, plan, "source", request.Sources, SourceDisplay, cancellationToken).ConfigureAwait(false);
+        var selectedSources = request.Sources.Select(SourceLabels.CanonicalKey).ToHashSet(StringComparer.Ordinal);
+        var sources = await FacetAsync(connection, plan, "source_key(source)", selectedSources,
+            SourceLabels.DisplayName, cancellationToken).ConfigureAwait(false);
         var projects = await FacetAsync(connection, plan, "project", request.Projects, ProjectDisplay, cancellationToken).ConfigureAwait(false);
         var types = await FacetAsync(connection, plan, "CAST(content_type AS TEXT)",
             request.ContentTypes.Select(value => ((int)value).ToString()).ToHashSet(StringComparer.Ordinal),
@@ -515,12 +612,6 @@ public sealed partial class SqliteSearchIndexService
 
     private static DateTime FromUnixRequired(long value) =>
         DateTimeOffset.FromUnixTimeSeconds(value).UtcDateTime;
-
-    private static string SourceDisplay(string key) =>
-        key.Contains("work", StringComparison.OrdinalIgnoreCase) ? "Work"
-        : key.Contains("chatgpt", StringComparison.OrdinalIgnoreCase) ? "ChatGPT"
-        : key == "unknown" ? "来源未知"
-        : key;
 
     private static string ProjectDisplay(string key) => key == "none" ? "未分类" : key;
 

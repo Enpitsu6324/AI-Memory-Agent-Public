@@ -1,0 +1,13 @@
+{
+  "category": "secret",
+  "remember": [],
+  "avoid": [
+    "MockCompareFalcon"
+  ],
+  "sensitive": [
+    "MockCompareFalcon"
+  ],
+  "duplicate": [],
+  "supersede": [],
+  "suggest": []
+}

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using AIMemoryAgent.Access;
 using AIMemoryAgent.Canonical;
+using AIMemoryAgent.MemoryCore;
 
 namespace AIMemoryAgent.SearchIndex;
 
@@ -16,33 +17,49 @@ internal sealed class MarkdownCorpusScanner
 {
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private readonly string _canonicalRoot;
-    private readonly string _memoryRoot;
+    private readonly Func<VaultMemoryStore> _vault;
+    private volatile IReadOnlyList<VaultDiagnostic> _vaultDiagnostics = [];
 
-    public MarkdownCorpusScanner(string canonicalRoot, string memoryRoot)
+    public IReadOnlyList<VaultDiagnostic> VaultDiagnostics => _vaultDiagnostics;
+    public VaultMemory? ReadMemory(string id) => _vault().ReadMemory(id);
+
+    public MarkdownCorpusScanner(string canonicalRoot, Func<VaultMemoryStore> vault)
     {
         _canonicalRoot = Path.GetFullPath(canonicalRoot);
-        _memoryRoot = Path.GetFullPath(memoryRoot);
+        _vault = vault;
     }
 
-    public IEnumerable<CorpusDocument> Scan()
+    public IEnumerable<CorpusDocument> Scan(Action<int, int>? progress, CancellationToken cancellationToken)
     {
         var projects = new Dictionary<(string Source, string Project), (DateTime First, DateTime Last, int Messages)>();
+        var localMessages = new HashSet<(string ConversationId, string MessageId, string Hash)>();
         var conversationOrigins = new Dictionary<string, (string Source, string Project)>(StringComparer.Ordinal);
         var conversations = Path.Combine(_canonicalRoot, "conversations");
-        if (Directory.Exists(conversations))
+        var directories = Directory.Exists(conversations)
+            ? Directory.EnumerateDirectories(conversations, "conv_*", SearchOption.TopDirectoryOnly).Order(StringComparer.Ordinal).ToArray() : [];
+        var snapshot = progress is null ? null : _vault().ReadSnapshot();
+        var total = directories.Length + (snapshot?.Memories.Count ?? 0);
+        var processed = 0;
+        progress?.Invoke(0, total);
+        if (directories.Length > 0)
         {
             var verifier = new CanonicalIntegrityVerifier();
-            foreach (var directory in Directory.EnumerateDirectories(conversations, "conv_*", SearchOption.TopDirectoryOnly)
-                         .OrderBy(path => path, StringComparer.Ordinal))
+            foreach (var directory in directories)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (!verifier.VerifyConversation(directory).Passed)
                     throw new SearchIndexException("INDEX_CANONICAL_INTEGRITY_FAILED", "标准对话完整性检查失败，搜索索引未读取受影响内容。");
 
                 var metadata = ParseMetadata(File.ReadAllText(Path.Combine(directory, "conversation.md"), StrictUtf8));
+                var coverage = metadata.GetValueOrDefault("Coverage") ?? "unknown";
+                if (coverage == CanonicalConversation.InternalCoverage)
+                {
+                    progress?.Invoke(++processed, total);
+                    continue;
+                }
                 var conversationId = Required(metadata, "Conversation-ID");
                 var source = Required(metadata, "Source");
                 var project = metadata.GetValueOrDefault("Project-Key") ?? "none";
-                var coverage = metadata.GetValueOrDefault("Coverage") ?? "unknown";
                 var first = ParseUtc(metadata.GetValueOrDefault("First-Seen-UTC"));
                 var last = ParseUtc(metadata.GetValueOrDefault("Last-Seen-UTC"));
                 var parsed = Directory.EnumerateFiles(Path.Combine(directory, "messages"), "*.md")
@@ -59,6 +76,7 @@ internal sealed class MarkdownCorpusScanner
 
                 foreach (var message in parsed)
                 {
+                    localMessages.Add((conversationId, message.MessageId, message.SourceHash));
                     var relative = Path.GetRelativePath(_canonicalRoot, message.Path).Replace(Path.DirectorySeparatorChar, '/');
                     yield return new CorpusDocument(
                         "conversation:" + message.MessageId, LibraryContentType.Conversation, "canonical",
@@ -67,6 +85,7 @@ internal sealed class MarkdownCorpusScanner
                         message.Sequence, null, coverage, message.SourceHash, message.RawReferences, [],
                         HashFile(message.Path) + ":" + relative);
                 }
+                progress?.Invoke(++processed, total);
             }
         }
 
@@ -82,65 +101,59 @@ internal sealed class MarkdownCorpusScanner
                 Hex(body + project.Value.Last.ToUniversalTime().ToString("O")));
         }
 
-        var memoryDocuments = Path.Combine(_memoryRoot, "documents");
-        if (!Directory.Exists(memoryDocuments)) yield break;
-        VerifyManifest(memoryDocuments);
-        var memoriesRoot = Path.Combine(memoryDocuments, "memories");
-        if (!Directory.Exists(memoriesRoot)) yield break;
-        foreach (var directory in Directory.EnumerateDirectories(memoriesRoot, "memory_*")
-                     .OrderBy(path => path, StringComparer.Ordinal))
+        var vault = snapshot ?? _vault().ReadSnapshot();
+        _vaultDiagnostics = vault.Diagnostics;
+        foreach (var memory in vault.Memories)
         {
-            var memoryPath = Path.Combine(directory, "memory.md");
-            var memory = ParseBodyDocument(memoryPath);
-            var memoryId = Required(memory.Metadata, "Memory-ID");
-            var type = Required(memory.Metadata, "Type");
-            var status = Required(memory.Metadata, "Status");
-            var project = memory.Metadata.GetValueOrDefault("Project-Key") ?? "none";
-            var revisionNumber = int.TryParse(memory.Metadata.GetValueOrDefault("Revision"), out var revision)
-                ? revision : throw new InvalidDataException("Memory revision is invalid.");
-            var revisionPath = Path.Combine(directory, "revisions", $"{revisionNumber:D6}.md");
-            var revisionDocument = ParseBodyDocument(revisionPath);
-            var occurred = ParseUtc(revisionDocument.Metadata.GetValueOrDefault("Created-UTC"));
-            var references = ParseSourceReferences(revisionDocument.Metadata.GetValueOrDefault("Source-Refs"));
-            var source = references.ConversationId is not null
-                && conversationOrigins.TryGetValue(references.ConversationId, out var origin)
-                ? origin.Source
-                : "unknown";
-            if (project == "none" && references.ConversationId is not null
-                && conversationOrigins.TryGetValue(references.ConversationId, out origin))
-                project = origin.Project;
-            var sourceVersion = HashFile(memoryPath) + ":" + HashFile(revisionPath);
-            var focusMessageId = references.MessageIds.Order(StringComparer.Ordinal).FirstOrDefault();
+            cancellationToken.ThrowIfCancellationRequested();
+            var revision = memory.Current;
+            var localEvidence = revision.Evidence.Concat(memory.Evidence)
+                .Where(item => localMessages.Contains((item.ConversationId, item.MessageId, item.SourceHash)));
+            var local = localEvidence.FirstOrDefault(item => item.BlockNumber.HasValue) ?? localEvidence.FirstOrDefault();
+            var source = revision.Source.Source;
+            var project = memory.ProjectKey;
+            if (local is not null && conversationOrigins.TryGetValue(local.ConversationId, out var origin))
+            {
+                if (source == "unknown") source = origin.Source;
+                if (project == "none") project = origin.Project;
+            }
+            var status = revision.Status.ToString().ToLowerInvariant();
+            var focus = local?.BlockNumber is not null ? local.ConversationId + "\0" + local.MessageId : local?.ConversationId ?? "";
+            var version = Hex(string.Join("\n", memory.Revisions.Select(item => item.ContentHash)
+                .Prepend(focus).Prepend(source).Prepend(project)));
+            var references = memory.Evidence.SelectMany(item => item.RawRefs).Distinct(StringComparer.Ordinal).ToArray();
+            var ids = memory.Evidence.Select(item => item.MessageId).Distinct(StringComparer.Ordinal).ToArray();
+            var coverage = memory.HasConflict ? "memory-conflict" : "memory";
             yield return new CorpusDocument(
-                "memory:" + memoryId, LibraryContentType.LongTermMemory, "memory", source, project, null, "长期记忆", occurred, occurred,
-                status, memory.Body, NormalizeSearch("长期记忆\n" + memory.Body), references.ConversationId,
-                focusMessageId, null, memoryId, "memory", revisionDocument.Metadata.GetValueOrDefault("Content-Hash"),
-                references.RawReferences, references.MessageIds, sourceVersion);
+                "memory:" + memory.MemoryId, LibraryContentType.LongTermMemory, "memory", source, project, null,
+                "长期记忆", revision.CreatedUtc, revision.CreatedUtc, status, revision.Statement,
+                NormalizeSearch("长期记忆\n" + revision.Statement), local?.ConversationId, local?.MessageId, null,
+                memory.MemoryId, coverage, revision.ContentHash, references, ids, version);
 
-            if (type == "event")
+            if (memory.Kind == MemoryKind.Event)
             {
                 yield return new CorpusDocument(
-                    "timeline:" + memoryId, LibraryContentType.Timeline, "timeline", source, project, null, "时间线记录", occurred, occurred,
-                    status, memory.Body, NormalizeSearch("时间线记录\n" + memory.Body), references.ConversationId,
-                    focusMessageId, null, memoryId, "memory-derived", revisionDocument.Metadata.GetValueOrDefault("Content-Hash"),
-                    references.RawReferences, references.MessageIds, sourceVersion + ":timeline");
+                    "timeline:" + memory.MemoryId, LibraryContentType.Timeline, "timeline", source, project, null,
+                    "时间线记录", revision.CreatedUtc, revision.CreatedUtc, status, revision.Statement,
+                    NormalizeSearch("时间线记录\n" + revision.Statement), local?.ConversationId, local?.MessageId, null,
+                    memory.MemoryId, coverage, revision.ContentHash, references, ids, version + ":timeline");
             }
-            else if (type == "project_state")
+            else if (memory.Kind == MemoryKind.ProjectState)
             {
                 yield return new CorpusDocument(
-                    "memory-project:" + memoryId, LibraryContentType.ProjectRecord, "memory-project", source, project, null,
-                    project == "none" ? "项目记录" : project, occurred, occurred, status, memory.Body,
-                    NormalizeSearch("项目记录\n" + memory.Body), references.ConversationId, focusMessageId, null, memoryId,
-                    "memory-derived", revisionDocument.Metadata.GetValueOrDefault("Content-Hash"), references.RawReferences,
-                    references.MessageIds, sourceVersion + ":project");
+                    "memory-project:" + memory.MemoryId, LibraryContentType.ProjectRecord, "memory-project", source, project, null,
+                    project == "none" ? "项目记录" : project, revision.CreatedUtc, revision.CreatedUtc, status, revision.Statement,
+                    NormalizeSearch("项目记录\n" + revision.Statement), local?.ConversationId, local?.MessageId, null,
+                    memory.MemoryId, coverage, revision.ContentHash, references, ids, version + ":project");
             }
+            progress?.Invoke(++processed, total);
         }
     }
 
     public DateTime LatestSourceWriteUtc()
     {
-        var latest = DateTime.UnixEpoch;
-        foreach (var root in new[] { _canonicalRoot, Path.Combine(_memoryRoot, "documents") })
+        var latest = _vault().LatestWriteUtc();
+        foreach (var root in new[] { _canonicalRoot })
         {
             if (!Directory.Exists(root)) continue;
             foreach (var path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
@@ -190,49 +203,6 @@ internal sealed class MarkdownCorpusScanner
         return result;
     }
 
-    private static SourceReferenceSet ParseSourceReferences(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return new SourceReferenceSet(null, [], []);
-        var messages = new HashSet<string>(StringComparer.Ordinal);
-        var raws = new HashSet<string>(StringComparer.Ordinal);
-        string? conversation = null;
-        foreach (var entry in value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var parts = entry.Split('|', 4, StringSplitOptions.None);
-            if (parts.Length != 4) continue;
-            conversation ??= parts[0];
-            messages.Add(parts[1]);
-            raws.Add(parts[3]);
-        }
-        return new SourceReferenceSet(conversation, messages.ToArray(), raws.ToArray());
-    }
-
-    private static void VerifyManifest(string root)
-    {
-        var manifest = Path.Combine(root, "integrity.manifest");
-        if (!File.Exists(manifest))
-            throw new SearchIndexException("INDEX_MEMORY_INTEGRITY_FAILED", "长期记忆完整性清单缺失。");
-        var listed = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var line in File.ReadLines(manifest))
-        {
-            if (!line.StartsWith("File: ", StringComparison.Ordinal)) continue;
-            var parts = line[6..].Split(" sha256:", 2, StringSplitOptions.None);
-            if (parts.Length != 2 || !listed.Add(parts[0]))
-                throw new SearchIndexException("INDEX_MEMORY_INTEGRITY_FAILED", "长期记忆完整性清单无效。");
-            var path = Path.GetFullPath(Path.Combine(root, parts[0].Replace('/', Path.DirectorySeparatorChar)));
-            var prefix = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) || !File.Exists(path)
-                || HashFile(path) != "sha256:" + parts[1])
-                throw new SearchIndexException("INDEX_MEMORY_INTEGRITY_FAILED", "长期记忆文件未通过完整性检查。");
-        }
-        var actual = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
-            .Where(path => !string.Equals(path, manifest, StringComparison.OrdinalIgnoreCase))
-            .Select(path => Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/'))
-            .ToHashSet(StringComparer.Ordinal);
-        if (!listed.SetEquals(actual))
-            throw new SearchIndexException("INDEX_MEMORY_INTEGRITY_FAILED", "长期记忆清单未覆盖完整文件集合。");
-    }
-
     private static string BuildConversationTitle(string? body)
     {
         if (string.IsNullOrWhiteSpace(body)) return "未命名对话";
@@ -266,7 +236,6 @@ internal sealed class MarkdownCorpusScanner
     private sealed record ParsedMessage(string Path, string MessageId, int Sequence, LibraryRole Role,
         DateTime OccurredUtc, string SourceHash, string[] RawReferences, string Body);
     private sealed record BodyDocument(Dictionary<string, string> Metadata, string Body);
-    private sealed record SourceReferenceSet(string? ConversationId, string[] MessageIds, string[] RawReferences);
 }
 
 public sealed class SearchIndexException(string code, string message, Exception? innerException = null)

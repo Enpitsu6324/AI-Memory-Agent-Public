@@ -1,0 +1,13 @@
+{
+  "category": "decision",
+  "remember": [
+    "SQLite"
+  ],
+  "avoid": [
+    "改用 Redis"
+  ],
+  "sensitive": [],
+  "duplicate": [],
+  "supersede": [],
+  "suggest": []
+}

@@ -5,7 +5,11 @@
     <AssemblyName>AIMemoryAgent.WinUIParityTests</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\\..\\src\\AIMemoryAgent.WinUI\\WindowLifetime.cs" Link="WindowLifetime.cs" />
+    <Compile Include="..\..\src\AIMemoryAgent.WinUI\PresentationItems.cs" Link="PresentationItems.cs" />
+    <Compile Include="..\..\src\AIMemoryAgent.Gateway\ProductSettingsStore.cs" Link="ProductSettingsStore.cs" />
     <ProjectReference Include="..\..\src\AIMemoryAgent.Access\AIMemoryAgent.Access.csproj" />
+    <ProjectReference Include="..\..\src\AIMemoryAgent.MemoryCore\AIMemoryAgent.MemoryCore.csproj" />
     <ProjectReference Include="..\..\src\AIMemoryAgent.Presentation\AIMemoryAgent.Presentation.csproj" />
     <ProjectReference Include="..\AIMemoryAgent.Testing\AIMemoryAgent.Testing.csproj" />
   </ItemGroup>

@@ -17,20 +17,21 @@ suite.Add("ProjectReferenceEdgesMatchFrozenLayers", () =>
         ["AIMemoryAgent.RawArchive"] = ["AIMemoryAgent.Persistence"],
         ["AIMemoryAgent.Canonical"] = [],
         ["AIMemoryAgent.Adapters.OpenAI.Raw"] = ["AIMemoryAgent.Canonical", "AIMemoryAgent.RawArchive"],
+        ["AIMemoryAgent.Adapters.WebExport.Raw"] = ["AIMemoryAgent.Canonical", "AIMemoryAgent.RawArchive"],
         ["AIMemoryAgent.Collector.OpenAI.Local"] =
             ["AIMemoryAgent.Adapters.OpenAI.Local", "AIMemoryAgent.RawArchive"],
+        ["AIMemoryAgent.Collector.WebExport.Local"] = ["AIMemoryAgent.RawArchive"],
         ["AIMemoryAgent.Extraction"] =
             ["AIMemoryAgent.Canonical", "AIMemoryAgent.MemoryCore"],
-        ["AIMemoryAgent.SearchIndex"] = ["AIMemoryAgent.Access", "AIMemoryAgent.Canonical"],
+        ["AIMemoryAgent.SearchIndex"] = ["AIMemoryAgent.Access", "AIMemoryAgent.Canonical", "AIMemoryAgent.MemoryCore"],
         ["AIMemoryAgent.Gateway"] =
-            ["AIMemoryAgent.Access", "AIMemoryAgent.Adapters.OpenAI.Local", "AIMemoryAgent.Adapters.OpenAI.Raw", "AIMemoryAgent.Canonical", "AIMemoryAgent.Collector.OpenAI.Local", "AIMemoryAgent.Extraction", "AIMemoryAgent.MemoryCore", "AIMemoryAgent.RawArchive", "AIMemoryAgent.SearchIndex"],
+            ["AIMemoryAgent.Access", "AIMemoryAgent.Adapters.OpenAI.Local", "AIMemoryAgent.Adapters.OpenAI.Raw", "AIMemoryAgent.Adapters.WebExport.Raw", "AIMemoryAgent.Canonical", "AIMemoryAgent.Collector.OpenAI.Local", "AIMemoryAgent.Collector.WebExport.Local", "AIMemoryAgent.Extraction", "AIMemoryAgent.MemoryCore", "AIMemoryAgent.RawArchive", "AIMemoryAgent.SearchIndex"],
         ["AIMemoryAgent.Library"] = ["AIMemoryAgent.Access"],
         ["AIMemoryAgent.Presentation"] = ["AIMemoryAgent.Access"],
         ["AIMemoryAgent.WinUI"] = ["AIMemoryAgent.Access", "AIMemoryAgent.Gateway", "AIMemoryAgent.Presentation"],
         ["AIMemoryAgent.Desktop"] = ["AIMemoryAgent.Access", "AIMemoryAgent.Gateway", "AIMemoryAgent.Library"],
-        ["AIMemoryAgent.Agent"] = ["AIMemoryAgent.Access", "AIMemoryAgent.Gateway"],
         ["AIMemoryAgent.App"] =
-            ["AIMemoryAgent.Adapters.OpenAI.Local", "AIMemoryAgent.Adapters.OpenAI.Raw", "AIMemoryAgent.Canonical", "AIMemoryAgent.Collector.OpenAI.Local", "AIMemoryAgent.Extraction", "AIMemoryAgent.MemoryCore", "AIMemoryAgent.RawArchive"]
+            ["AIMemoryAgent.Access", "AIMemoryAgent.Adapters.OpenAI.Local", "AIMemoryAgent.Adapters.OpenAI.Raw", "AIMemoryAgent.Canonical", "AIMemoryAgent.Collector.OpenAI.Local", "AIMemoryAgent.Extraction", "AIMemoryAgent.Gateway", "AIMemoryAgent.MemoryCore", "AIMemoryAgent.RawArchive"]
     };
 
     foreach (var project in Directory.EnumerateFiles(Path.Combine(repositoryRoot, "src"), "*.csproj", SearchOption.AllDirectories))

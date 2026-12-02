@@ -27,22 +27,28 @@ public sealed partial class MainWindow : Window
     private readonly InfoBar _notice = new() { IsOpen = false, IsClosable = true, Margin = new Thickness(12, 8, 12, 0) };
     private readonly Dictionary<string, FrameworkElement> _pages = new(StringComparer.OrdinalIgnoreCase);
     private readonly DispatcherQueueTimer _liveTimer;
+    private StackPanel? _coverageRows;
     private readonly object _statusRenderGate = new();
     private StatusPresentationState? _pendingStatusState;
     private bool _statusRenderQueued;
     private string _currentPage = "search";
     private AppThemeMode _themeMode = AppThemeMode.System;
+    private readonly bool _initialCloseToTray;
 
-    public MainWindow(IAIMemoryLibraryGateway gateway, string controlRoot, string initialPage, long startupTimestamp, UserOperationResult? startupRepair)
+    public MainWindow(IAIMemoryLibraryGateway gateway, string controlRoot, string initialPage, long startupTimestamp,
+        UserOperationResult? startupRepair, bool closeToTray)
     {
+        _initialCloseToTray = closeToTray;
         _gateway = gateway;
         _searchController = new(gateway);
         _readerController = new(gateway);
         _statusController = new(gateway);
         _settingsController = new(gateway);
         _themeStore = new(controlRoot);
-        Title = "AI 记忆馆 · WinUI 3";
+        Title = "AI 记忆馆";
         SystemBackdrop = new MicaBackdrop();
+        var icon = System.IO.Path.Combine(AppContext.BaseDirectory, "Tray.ico");
+        if (System.IO.File.Exists(icon)) AppWindow.SetIcon(icon);
 
         _root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         _root.RowDefinitions.Add(new RowDefinition());
@@ -65,6 +71,7 @@ public sealed partial class MainWindow : Window
         };
         _navigation.MenuItems.Add(Item("search", "馆藏", Symbol.Find));
         _navigation.MenuItems.Add(Item("reader", "阅读器", Symbol.Document));
+        _navigation.MenuItems.Add(Item("review", "候选审核", Symbol.Accept));
         _navigation.MenuItems.Add(Item("health", "状态与整理", Symbol.Repair));
         _navigation.MenuItems.Add(Item("coverage", "馆藏范围", Symbol.Library));
         _navigation.SelectionChanged += NavigationSelectionChanged;
@@ -80,6 +87,7 @@ public sealed partial class MainWindow : Window
         _liveTimer.IsRepeating = true;
         _liveTimer.Tick += async (_, _) =>
         {
+            _statusController.RefreshOperationProgress();
             if (_currentPage == "health") await _statusController.RefreshLightAsync(_lifetime.Token);
         };
         _liveTimer.Start();
@@ -96,6 +104,28 @@ public sealed partial class MainWindow : Window
         _ = LoadThemeAsync();
         Navigate(initialPage is "health" or "settings" or "coverage" ? initialPage : "search");
     }
+
+    internal bool CloseToTray => _settingsController.State.Settings?.CloseToTray ?? _initialCloseToTray;
+    internal event Action<string>? ActiveOperationsChanged;
+
+    internal async Task RunManualFromTrayAsync()
+    {
+        var settings = await _gateway.GetSettingsAsync(_lifetime.Token);
+        await _statusController.RunManualAsync(settings.ExtractionBatchSize, _lifetime.Token);
+    }
+
+    internal Task ToggleAutomaticFromTrayAsync(bool paused) => paused
+        ? _statusController.ResumeAsync(_lifetime.Token) : _statusController.PauseAsync(_lifetime.Token);
+
+    internal void OnMaintenanceCompleted() => Dispatch(() =>
+    {
+        if (_lifetime.IsCancellationRequested) return;
+        _ = RefreshStatusAsync();
+        if (_currentPage is "search" or "coverage") _ = RefreshSourceCoverageAsync();
+    });
+
+    private Task RefreshStatusAsync(bool diagnostics = false) =>
+        StatusPageRefresh.RunAsync(_statusController, _searchController, _currentPage == "health", diagnostics, _lifetime.Token);
 
     private static NavigationViewItem Item(string tag, string text, Symbol symbol) => new()
     {
@@ -117,6 +147,7 @@ public sealed partial class MainWindow : Window
         {
             "reader" => "阅读器",
             "health" => "状态与记忆整理",
+            "review" => "候选审核",
             "settings" => "设置",
             "coverage" => "当前馆藏范围",
             _ => "馆藏"
@@ -127,6 +158,7 @@ public sealed partial class MainWindow : Window
             {
                 "reader" => BuildReaderPage(),
                 "health" => BuildStatusPage(),
+                "review" => BuildReviewPage(),
                 "settings" => BuildSettingsPage(),
                 "coverage" => BuildCoveragePage(),
                 _ => BuildSearchPage()
@@ -136,8 +168,19 @@ public sealed partial class MainWindow : Window
         _contentHost.Children.Clear();
         _contentHost.Children.Add(content);
         SelectNavigation(page);
-        if (page == "health") _ = _statusController.RefreshFullAsync(false, _lifetime.Token);
-        if (page == "settings") _ = _settingsController.LoadAsync(_lifetime.Token);
+        if (page == "health")
+        {
+            RenderOperationProgress(_statusController.State);
+            _ = RefreshStatusAsync();
+        }
+        if (page == "settings")
+        {
+            RenderSettingsProgress(_statusController.State);
+            _ = _settingsController.LoadAsync(_lifetime.Token);
+            _ = RefreshModelKeyAsync();
+        }
+        if (page == "review") _ = RefreshReviewAsync();
+        if (page is "search" or "coverage") _ = RefreshSourceCoverageAsync();
         if (page == "search" && _searchController.State.Response is null) _ = _searchController.ApplyAsync(_searchController.State.Filter, _lifetime.Token);
     }
 
@@ -153,24 +196,36 @@ public sealed partial class MainWindow : Window
     {
         var panel = PageStack();
         panel.Children.Add(TitleText("当前馆藏范围"));
-        panel.Children.Add(Card(new StackPanel
-        {
-            Spacing = 14,
-            Children =
-            {
-                CoverageLine("✓", "本地 Work / Codex", "已收录", Colors.ForestGreen),
-                CoverageLine("—", "普通 ChatGPT 云端对话", "尚未接入", Colors.DarkGoldenrod),
-                CoverageLine("—", "iPhone 对话", "尚未接入", Colors.DarkGoldenrod),
-                CoverageLine("—", "其他来源", "尚未接入", Colors.DarkGoldenrod)
-            }
-        }));
+        _coverageRows = new StackPanel { Spacing = 14 };
+        _coverageRows.Children.Add(new TextBlock { Text = "正在读取来源…" });
+        panel.Children.Add(Card(_coverageRows));
         panel.Children.Add(new TextBlock
         {
-            Text = "馆藏来源筛选只显示当前索引中真实存在的来源；“未分类”表示尚未解析出项目，不会虚构项目归属。",
+            Text = "馆藏来源筛选只显示当前索引中真实存在的来源；“项目未解析”不会虚构项目归属。",
             TextWrapping = TextWrapping.Wrap,
             Opacity = 0.75
         });
         return Scroll(panel);
+    }
+
+    private async Task RefreshSourceCoverageAsync()
+    {
+        IReadOnlyList<ProductHealthComponent> sources;
+        try { sources = await _gateway.GetSourceCoverageAsync(_lifetime.Token); }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { return; }
+        catch (Exception) { sources = []; }
+        if (_lifetime.IsCancellationRequested) return;
+        var summary = SourceCoverageText.Summary(sources);
+        if (_searchCoverageBanner is not null) _searchCoverageBanner.Message = summary;
+        if (_coverageRows is null) return;
+        _coverageRows.Children.Clear();
+        if (sources.Count == 0) _coverageRows.Children.Add(new TextBlock { Text = summary });
+        foreach (var source in sources)
+        {
+            var indexed = source.StatusZhCn == "已收录";
+            _coverageRows.Children.Add(CoverageLine(indexed ? "✓" : "—", source.NameZhCn,
+                source.StatusZhCn, indexed ? Colors.ForestGreen : Colors.DarkGoldenrod));
+        }
     }
 
     private static Grid CoverageLine(string glyph, string title, string state, Windows.UI.Color color)
@@ -199,8 +254,12 @@ public sealed partial class MainWindow : Window
     });
     private async Task LoadThemeAsync()
     {
-        var mode = await _themeStore.LoadAsync(_lifetime.Token).ConfigureAwait(false);
-        Dispatch(() => ApplyTheme(mode));
+        try
+        {
+            var mode = await _themeStore.LoadAsync(_lifetime.Token).ConfigureAwait(false);
+            Dispatch(() => ApplyTheme(mode));
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
     }
 
     private void ApplyTheme(AppThemeMode mode)
@@ -244,7 +303,12 @@ public sealed partial class MainWindow : Window
             state = _pendingStatusState;
             _pendingStatusState = null;
         }
-        if (state is not null) RenderStatusState(state);
+        if (state is not null)
+        {
+            RenderStatusState(state);
+            RenderSettingsProgress(state);
+            ActiveOperationsChanged?.Invoke(state.ActiveOperationNames);
+        }
 
         lock (_statusRenderGate)
         {
@@ -260,16 +324,11 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private Task AfterRenderAsync(Action action)
+    private void AfterRender(Action action) => DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
     {
-        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
-        {
-            try { action(); completion.SetResult(); }
-            catch (Exception exception) { completion.SetException(exception); }
-        });
-        return completion.Task;
-    }
+        try { action(); }
+        catch (Exception exception) { Debug.WriteLine($"WINUI_AFTER_RENDER_FAILED: {exception}"); }
+    });
 
     private void ShowNotice(string title, string message, InfoBarSeverity severity = InfoBarSeverity.Informational)
     {

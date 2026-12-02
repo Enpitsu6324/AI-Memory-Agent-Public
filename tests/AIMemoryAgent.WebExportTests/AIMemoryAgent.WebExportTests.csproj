@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/AIMemoryAgent.Adapters.WebExport.Raw/AIMemoryAgent.Adapters.WebExport.Raw.csproj" />
+    <ProjectReference Include="../../src/AIMemoryAgent.Canonical/AIMemoryAgent.Canonical.csproj" />
+    <ProjectReference Include="../../src/AIMemoryAgent.Collector.WebExport.Local/AIMemoryAgent.Collector.WebExport.Local.csproj" />
+    <ProjectReference Include="../../src/AIMemoryAgent.RawArchive/AIMemoryAgent.RawArchive.csproj" />
+    <ProjectReference Include="../AIMemoryAgent.Testing/AIMemoryAgent.Testing.csproj" />
+    <None Include="../Fixtures/WebExport/*.md" Link="Fixtures/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,13 @@
+{
+  "category": "project",
+  "remember": [
+    "天线"
+  ],
+  "avoid": [
+    "天线已交付"
+  ],
+  "sensitive": [],
+  "duplicate": [],
+  "supersede": [],
+  "suggest": []
+}

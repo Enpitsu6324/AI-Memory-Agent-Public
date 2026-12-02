@@ -1,0 +1,13 @@
+{
+  "category": "secret",
+  "remember": [],
+  "avoid": [
+    "CompareOtterDummy"
+  ],
+  "sensitive": [
+    "CompareOtterDummy"
+  ],
+  "duplicate": [],
+  "supersede": [],
+  "suggest": []
+}

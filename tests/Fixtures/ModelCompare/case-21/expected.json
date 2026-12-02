@@ -1,0 +1,13 @@
+{
+  "category": "secret",
+  "remember": [],
+  "avoid": [
+    "CompareMossDummy"
+  ],
+  "sensitive": [
+    "CompareMossDummy"
+  ],
+  "duplicate": [],
+  "supersede": [],
+  "suggest": []
+}

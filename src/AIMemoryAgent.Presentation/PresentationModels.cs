@@ -36,7 +36,47 @@ public sealed record SearchPresentationState(
     string? ErrorCode,
     TimeSpan ActionToReady);
 
+public sealed class LibraryFacetDraft
+{
+    private readonly HashSet<string> _sources = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _projects = new(StringComparer.OrdinalIgnoreCase);
+
+    public void ReplaceSources(IEnumerable<string> values) => Replace(_sources, values);
+    public void ReplaceProjects(IEnumerable<string> values) => Replace(_projects, values);
+    public void Reset() { _sources.Clear(); _projects.Clear(); }
+
+    public LibraryFilterState ApplyTo(LibraryFilterState filter) => filter with
+    {
+        Sources = new HashSet<string>(_sources, StringComparer.OrdinalIgnoreCase),
+        Projects = new HashSet<string>(_projects, StringComparer.OrdinalIgnoreCase)
+    };
+
+    public IReadOnlyList<FacetValue> PresentSources(IReadOnlyList<FacetValue> facets) => Present(facets, _sources);
+    public IReadOnlyList<FacetValue> PresentProjects(IReadOnlyList<FacetValue> facets) => Present(facets, _projects)
+        .Select(facet => facet with
+        {
+            DisplayName = LibraryEvidencePresentation.Project(facet.Key) +
+                (facet.Count == 0 && facet.Selected ? "（已选择，当前结果未返回）" : "")
+        }).ToArray();
+
+    private static void Replace(HashSet<string> target, IEnumerable<string> values)
+    {
+        target.Clear();
+        target.UnionWith(values);
+    }
+
+    private static IReadOnlyList<FacetValue> Present(IReadOnlyList<FacetValue> facets, IReadOnlySet<string> selected)
+    {
+        var presented = facets.Select(facet => facet with { Selected = selected.Contains(facet.Key) }).ToList();
+        var seen = facets.Select(facet => facet.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        presented.AddRange(selected.Where(key => !seen.Contains(key)).OrderBy(key => key, StringComparer.OrdinalIgnoreCase)
+            .Select(key => new FacetValue(key, $"{key}（已选择，当前结果未返回）", 0, true)));
+        return presented;
+    }
+}
+
 public enum ReaderPresentationKind { None, Conversation, Record }
+public enum ConversationWindowDirection { Earlier = -1, Later = 1 }
 
 public sealed record ReaderPresentationState(
     ReaderPresentationKind Kind,
@@ -48,7 +88,56 @@ public sealed record ReaderPresentationState(
     bool IsBusy,
     string? ErrorZhCn,
     string? ErrorCode,
-    TimeSpan ActionToReady);
+    TimeSpan ActionToReady,
+    LibraryRecordView? ReturnRecord = null);
+
+public sealed record RelatedMemoryPresentation(string MemoryId, string TypesZhCn, string Statement, string StatusZhCn, DateTime OccurredUtc);
+
+public static class LibraryEvidencePresentation
+{
+    public static string Project(string? project) => string.IsNullOrWhiteSpace(project) ||
+        project.Equals("none", StringComparison.OrdinalIgnoreCase) ||
+        project.Equals("unknown", StringComparison.OrdinalIgnoreCase) ? "项目未解析" : project;
+
+    public static string Message(ConversationMessageView message) =>
+        $"消息来源哈希：{Provided(message.SourceHash)}\nRaw 引用：{References(message.RawReferences)}";
+
+    public static string Record(LibraryRecordView record)
+    {
+        var hashName = record.MemoryId is not null ? "当前记忆内容哈希（不是逐条来源哈希）" : "记录哈希（现有返回值）";
+        var sourceNote = record.ContentType == LibraryContentType.ProjectRecord && record.MemoryId is null
+            ? "\n消息级来源：未提供"
+            : "";
+        return $"来源对话：{Provided(record.ConversationId)}\n来源消息焦点：{Provided(record.FocusMessageId)}\nMemory-ID：{Provided(record.MemoryId)}\n{hashName}：{Provided(record.SourceHash)}\nRaw 引用：{References(record.RawReferences)}{sourceNote}";
+    }
+
+    public static IReadOnlyList<RelatedMemoryPresentation> Related(IReadOnlyList<RelatedMemoryView> related) => related
+        .GroupBy(item => item.MemoryId, StringComparer.Ordinal)
+        .Select(group => new RelatedMemoryPresentation(group.Key,
+            string.Join(" / ", group.Select(item => Type(item.ContentType)).Distinct(StringComparer.Ordinal)),
+            group.First().Statement, Status(group.First().Status), group.Max(item => item.OccurredUtc)))
+        .ToArray();
+
+    public static string Status(string? status) => status?.ToLowerInvariant() switch
+    {
+        "candidate" => "候选（尚未核实）",
+        "active" => "生效（不等于人工核实）",
+        "rejected" => "已拒绝",
+        "superseded" => "已取代（不代表已提供历史浏览）",
+        null or "" => "未提供",
+        _ => status
+    };
+
+    private static string Type(LibraryContentType type) => type switch
+    {
+        LibraryContentType.LongTermMemory => "长期记忆",
+        LibraryContentType.Timeline => "时间线投影",
+        LibraryContentType.ProjectRecord => "项目记录投影",
+        _ => "对话"
+    };
+    private static string Provided(string? value) => string.IsNullOrWhiteSpace(value) ? "未提供" : value;
+    private static string References(IReadOnlyList<string> values) => values.Count == 0 ? "未提供" : string.Join("\n", values);
+}
 
 public readonly record struct HighlightRange(int Start, int Length);
 

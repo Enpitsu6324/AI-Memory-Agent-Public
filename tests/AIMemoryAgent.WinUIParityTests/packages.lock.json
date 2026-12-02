@@ -5,6 +5,15 @@
       "aimemoryagent.access": {
         "type": "Project"
       },
+      "aimemoryagent.memorycore": {
+        "type": "Project",
+        "dependencies": {
+          "AIMemoryAgent.Persistence": "[1.0.0, )"
+        }
+      },
+      "aimemoryagent.persistence": {
+        "type": "Project"
+      },
       "aimemoryagent.presentation": {
         "type": "Project",
         "dependencies": {

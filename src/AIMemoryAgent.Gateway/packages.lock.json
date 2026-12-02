@@ -2,6 +2,12 @@
   "version": 1,
   "dependencies": {
     "net8.0-windows7.0": {
+      "System.Security.Cryptography.ProtectedData": {
+        "type": "Direct",
+        "requested": "[8.0.0, )",
+        "resolved": "8.0.0",
+        "contentHash": "+TUFINV2q2ifyXauQXRwy4CiBhqvDEDZeVJU7qfxya4aRYOKzVBpN+4acx25VcPB9ywUN6C0n8drWl110PhZEg=="
+      },
       "Microsoft.Data.Sqlite": {
         "type": "Transitive",
         "resolved": "10.0.11",
@@ -68,6 +74,13 @@
           "AIMemoryAgent.RawArchive": "[1.0.0, )"
         }
       },
+      "aimemoryagent.adapters.webexport.raw": {
+        "type": "Project",
+        "dependencies": {
+          "AIMemoryAgent.Canonical": "[1.0.0, )",
+          "AIMemoryAgent.RawArchive": "[1.0.0, )"
+        }
+      },
       "aimemoryagent.canonical": {
         "type": "Project"
       },
@@ -75,6 +88,12 @@
         "type": "Project",
         "dependencies": {
           "AIMemoryAgent.Adapters.OpenAI.Local": "[1.0.0, )",
+          "AIMemoryAgent.RawArchive": "[1.0.0, )"
+        }
+      },
+      "aimemoryagent.collector.webexport.local": {
+        "type": "Project",
+        "dependencies": {
           "AIMemoryAgent.RawArchive": "[1.0.0, )"
         }
       },
@@ -105,6 +124,7 @@
         "dependencies": {
           "AIMemoryAgent.Access": "[1.0.0, )",
           "AIMemoryAgent.Canonical": "[1.0.0, )",
+          "AIMemoryAgent.MemoryCore": "[1.0.0, )",
           "Microsoft.Data.Sqlite": "[10.0.11, )"
         }
       }

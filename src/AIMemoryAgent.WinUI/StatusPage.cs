@@ -9,10 +9,8 @@ namespace AIMemoryAgent.WinUI;
 public sealed partial class MainWindow
 {
     private TextBlock? _overallHealth;
-    private TextBlock? _agentIpcStatus;
+    private TextBlock? _backgroundStatus;
     private ItemsControl? _healthComponents;
-    private InfoBar? _agentUnavailable;
-    private Button? _agentDiagnostic;
     private TextBlock? _automaticStatus;
     private TextBlock? _autoCounters;
     private TextBlock? _manualStatus;
@@ -24,6 +22,13 @@ public sealed partial class MainWindow
     private Button? _runManual;
     private Button? _stopManual;
     private ProgressRing? _healthBusy;
+    private TextBlock? _indexStatus;
+    private TextBlock? _indexOperation;
+    private Button? _rebuildIndex;
+    private Button? _cancelIndex;
+    private StackPanel? _ongoingOperations;
+    private TextBlock? _idleOperations;
+    private readonly Dictionary<string, (TextBlock Text, ProgressBar Bar, Button Cancel)> _operationRows = new(StringComparer.Ordinal);
     private readonly HealthPanelPresentation _healthPanel = new();
     private ProductHealthReport? _lastRenderedHealth;
     private UserOperationResult? _lastPresentedOperation;
@@ -39,8 +44,8 @@ public sealed partial class MainWindow
         titleRow.Children.Add(TitleText("状态与记忆整理"));
         var refresh = new Button { Content = "刷新状态" };
         var diagnose = new Button { Content = "运行完整诊断" };
-        refresh.Click += async (_, _) => await _statusController.RefreshFullAsync(false, _lifetime.Token);
-        diagnose.Click += async (_, _) => await _statusController.RefreshFullAsync(true, _lifetime.Token);
+        refresh.Click += async (_, _) => await RefreshStatusAsync();
+        diagnose.Click += async (_, _) => await RefreshStatusAsync(diagnostics: true);
         Grid.SetColumn(refresh, 1); titleRow.Children.Add(refresh); Grid.SetColumn(diagnose, 2); titleRow.Children.Add(diagnose);
         panel.Children.Add(titleRow);
 
@@ -48,11 +53,39 @@ public sealed partial class MainWindow
         panel.Children.Add(_healthBusy);
         var overall = new StackPanel { Spacing = 6 };
         _overallHealth = new TextBlock { Text = "正在检查…", FontSize = 20, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
-        _agentIpcStatus = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.75 };
-        overall.Children.Add(_overallHealth); overall.Children.Add(_agentIpcStatus);
+        _backgroundStatus = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.75 };
+        overall.Children.Add(_overallHealth); overall.Children.Add(_backgroundStatus);
         panel.Children.Add(Card(overall));
 
-        panel.Children.Add(new TextBlock { Text = "数据与 Agent 健康", FontSize = 19, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        _ongoingOperations = new StackPanel { Spacing = 8 };
+        _ongoingOperations.Children.Add(new TextBlock { Text = "正在进行", FontSize = 19, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        _idleOperations = ModelText("当前没有正在进行的操作。");
+        _ongoingOperations.Children.Add(_idleOperations);
+        panel.Children.Add(Card(_ongoingOperations));
+
+        var indexPanel = new StackPanel { Spacing = 8 };
+        indexPanel.Children.Add(new TextBlock { Text = "搜索索引", FontSize = 19, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        _indexStatus = new TextBlock { Text = "尚未检查索引", TextWrapping = TextWrapping.Wrap };
+        _indexOperation = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        indexPanel.Children.Add(_indexStatus);
+        indexPanel.Children.Add(new TextBlock { Text = "用于检索已收录的馆藏；不会采集新内容或启动记忆整理。", TextWrapping = TextWrapping.Wrap, Opacity = 0.75 });
+        var indexButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        _rebuildIndex = new Button { Content = "建立/重建索引" };
+        _cancelIndex = new Button { Content = "取消索引操作", IsEnabled = false };
+        _rebuildIndex.Click += async (_, _) =>
+        {
+            var token = _lifetime.Token;
+            if (await _statusController.RebuildIndexAsync(token) && !token.IsCancellationRequested)
+                await Task.WhenAll(_statusController.RefreshFullAsync(false, token),
+                    _searchController.ApplyAsync(_searchController.State.Filter, token));
+        };
+        _cancelIndex.Click += (_, _) => _statusController.CancelIndexRebuild();
+        indexButtons.Children.Add(_rebuildIndex); indexButtons.Children.Add(_cancelIndex);
+        indexPanel.Children.Add(indexButtons); indexPanel.Children.Add(_indexOperation);
+        panel.Children.Add(Card(indexPanel));
+        panel.Children.Add(BuildModelStatusCard());
+
+        panel.Children.Add(new TextBlock { Text = "数据健康", FontSize = 19, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
         _healthComponents = new ItemsControl
         {
             ItemsPanel = StableHealthItemsPanel(),
@@ -63,24 +96,12 @@ public sealed partial class MainWindow
 
         panel.Children.Add(new TextBlock { Text = "整理控制", FontSize = 19, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
         var control = new StackPanel { Spacing = 9 };
-        _agentDiagnostic = new Button { Content = "运行 Agent 诊断" };
-        _agentDiagnostic.Click += async (_, _) => await _statusController.RefreshFullAsync(true, _lifetime.Token);
-        _agentUnavailable = new InfoBar
-        {
-            IsOpen = false,
-            IsClosable = false,
-            Severity = InfoBarSeverity.Warning,
-            Title = "后台 Agent 不可用",
-            Message = "后台 Agent 未运行，当前无法进行记忆整理。",
-            ActionButton = _agentDiagnostic
-        };
         _manualStatus = new TextBlock { Text = "手动整理：未运行", FontSize = 17, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
         _automaticStatus = new TextBlock { Text = "自动整理：正在读取", TextWrapping = TextWrapping.Wrap };
         _autoCounters = new TextBlock { Text = "当前速度：0 条/秒 · 本轮已处理：0", TextWrapping = TextWrapping.Wrap, Opacity = 0.78 };
         _manualProgress = new ProgressBar { Minimum = 0, Maximum = 1, Value = 0, Height = 7 };
         _manualCounters = new TextBlock { Text = "尚无活动手动任务。", TextWrapping = TextWrapping.Wrap, Opacity = 0.78 };
         _conditionStatus = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.75 };
-        control.Children.Add(_agentUnavailable);
         control.Children.Add(_manualStatus); control.Children.Add(_manualProgress); control.Children.Add(_manualCounters);
         control.Children.Add(new Border { Height = 1, Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Gray), Opacity = 0.25 });
         control.Children.Add(_automaticStatus); control.Children.Add(_autoCounters); control.Children.Add(_conditionStatus);
@@ -91,6 +112,7 @@ public sealed partial class MainWindow
         {
             var batch = _settingsController.State.Settings?.ExtractionBatchSize ?? 25;
             await _statusController.RunManualAsync(batch, _lifetime.Token);
+            await _statusController.RefreshModelStatusAsync(_lifetime.Token);
         };
         _stopManual.Click += async (_, _) => await _statusController.StopManualAsync(_lifetime.Token);
         _pauseAuto.Click += async (_, _) => await _statusController.PauseAsync(_lifetime.Token);
@@ -104,7 +126,15 @@ public sealed partial class MainWindow
     private void RenderStatusState(StatusPresentationState state)
     {
         if (_overallHealth is null) return;
+        RenderOperationProgress(state);
         SetActive(_healthBusy!, state.IsFullRefreshRunning);
+        SetText(_indexStatus!, state.IsIndexRebuildRunning ? "正在建立索引…" : state.IndexStatus is null
+            ? "尚未检查索引，请刷新状态。" : !state.IndexStatus.Exists
+            ? "尚未建立搜索索引；建立后才能检索馆藏。" : state.IndexStatus.StatusTextZhCn);
+        SetEnabled(_rebuildIndex!, !state.IsIndexRebuildRunning && !state.IsFullRefreshRunning);
+        SetEnabled(_cancelIndex!, state.IsIndexRebuildRunning);
+        SetText(_indexOperation!, state.IndexOperation is null ? "" :
+            state.IndexOperation.TitleZhCn + "：" + state.IndexOperation.ExplanationZhCn + CodeSuffix(state.IndexOperation.ErrorCode));
         if (state.Health is not null && !ReferenceEquals(state.Health, _lastRenderedHealth))
         {
             _lastRenderedHealth = state.Health;
@@ -120,59 +150,27 @@ public sealed partial class MainWindow
         }
 
         var extraction = state.Extraction;
+        RenderModelStatus(state);
+        RenderModelProgress(state.ModelEstimate, extraction?.ModelRun);
         if (extraction is not null)
         {
-            var ipc = extraction.AgentIpc;
-            var agentReady = ipc is
-            {
-                AgentProcessAlive: true,
-                AgentIpcReady: true,
-                AgentProtocolCompatible: true,
-                AgentHeartbeatFresh: true
-            };
-            var agentMissing = ipc is null || !ipc.AgentProcessAlive;
-            var unavailableTitle = ipc?.ErrorCode switch
-            {
-                "AGENT_EXECUTABLE_MISSING_OR_QUARANTINED" or "AGENT_PROCESS_TERMINATED_UNEXPECTEDLY" => "后台 Agent 异常终止",
-                "AGENT_RESTART_LIMIT_REACHED" => "后台 Agent 已停止自动恢复",
-                _ => "后台 Agent 不可用"
-            };
-            var unavailableMessage = ipc?.ErrorCode switch
-            {
-                "AGENT_EXECUTABLE_MISSING_OR_QUARANTINED" =>
-                    "后台 Agent 可能被安全软件阻止或隔离，请检查安全软件事件记录。程序不会反复自动重启。",
-                "AGENT_PROCESS_TERMINATED_UNEXPECTEDLY" =>
-                    "后台 Agent 进程异常终止。请先运行诊断并检查安全软件事件记录。",
-                "AGENT_RESTART_LIMIT_REACHED" =>
-                    "Agent 多次异常终止，已停止自动重启以避免循环。请检查安全软件事件记录。",
-                "AGENT_RESTART_BACKOFF_ACTIVE" =>
-                    "Agent 异常终止后正在安全退避，暂不重复启动。最后一次耐久进度已保留。",
-                "AGENT_RESTART_STATE_INVALID" =>
-                    "Agent 恢复状态损坏，已停止自动重启。请运行诊断。",
-                _ when agentMissing => "后台 Agent 未运行，当前无法进行记忆整理。",
-                _ => "后台 Agent 暂未就绪，当前无法进行记忆整理；可运行诊断查看原因。"
-            };
-            SetText(_agentIpcStatus!, ipc is null ? "Agent IPC：状态未知" :
-                $"Agent 进程：{Mark(ipc.AgentProcessAlive)} · IPC：{Mark(ipc.AgentIpcReady)} · 协议：{Mark(ipc.AgentProtocolCompatible)} · 心跳：{Mark(ipc.AgentHeartbeatFresh)}" +
-                (ipc.ErrorCode is null ? "" : $" · 技术代码：{ipc.ErrorCode}"));
-            SetTitle(_agentUnavailable!, unavailableTitle);
-            SetText(_agentUnavailable!, unavailableMessage);
-            SetOpen(_agentUnavailable!, !agentReady);
-
-            SetText(_automaticStatus!, agentReady
-                ? $"自动整理：{ExtractionModeProjection.UserModeZhCn(extraction)} · {extraction.StateZhCn}\n执行者：{extraction.ExecutionOwnerZhCn} · 执行权：{extraction.LeaseStateZhCn} · Pending：{extraction.PendingCount:N0}"
-                : $"自动整理：不可用\n{unavailableMessage}");
+            var maintenance = extraction.BackgroundMaintenance;
+            var background = maintenance?.IsRunning == true ? "运行中" : extraction.IsPaused ? "整理已暂停" : "等待下轮";
+            var last = maintenance?.LastCompletedUtc is DateTime checkedAt
+                ? $"{checkedAt.ToLocalTime():HH:mm:ss} · {maintenance.ErrorCode ?? "完成"}" : "尚无结果";
+            SetText(_backgroundStatus!, $"后台维护：{background} · 上次结果：{last}");
+            SetText(_automaticStatus!, $"自动整理：{ExtractionModeProjection.UserModeZhCn(extraction)} · {extraction.StateZhCn}\n待整理：{extraction.PendingCount:N0}");
             RenderAutoProgress(state.AutoProgress);
             SetText(_conditionStatus!, extraction.Conditions is null ? "" : string.Join("\n", extraction.Conditions.Select(condition =>
                 $"{(condition.Satisfied ? "✓" : "✗")} {condition.NameZhCn}：{condition.CurrentZhCn} / {condition.RequirementZhCn}")));
 
             RenderManualProgress(state.ManualProgress);
 
-            SetEnabled(_runManual!, agentReady && extraction.CanRunNow && !state.IsManualRequestRunning);
+            SetEnabled(_runManual!, extraction.CanRunNow && !state.IsManualRequestRunning);
             SetContent(_runManual!, state.IsManualRequestRunning ? "正在请求…" : extraction.ManualRun?.IsActive == true ? "手动整理进行中" : "立即整理");
-            SetEnabled(_stopManual!, agentReady && extraction.CanStopManual && state.ManualProgress?.Snapshot.IsActive == true);
-            SetEnabled(_pauseAuto!, agentReady && extraction.CanPause);
-            SetEnabled(_resumeAuto!, agentReady && extraction.CanResume);
+            SetEnabled(_stopManual!, extraction.CanStopManual && state.ManualProgress?.Snapshot.IsActive == true);
+            SetEnabled(_pauseAuto!, extraction.CanPause);
+            SetEnabled(_resumeAuto!, extraction.CanResume);
         }
 
         if (state.LastOperation is not null && !ReferenceEquals(state.LastOperation, _lastPresentedOperation))
@@ -189,7 +187,62 @@ public sealed partial class MainWindow
             _lastPresentedError = error;
             ShowNotice("状态读取失败", state.ErrorZhCn! + CodeSuffix(state.ErrorCode), InfoBarSeverity.Warning);
         }
-        if (error is null) _lastPresentedError = null;
+        if (error is null)
+        {
+            if (_notice.Title == "状态读取失败") _notice.IsOpen = false;
+            _lastPresentedError = null;
+        }
+    }
+
+    private void RenderOperationProgress(StatusPresentationState state)
+    {
+        if (_ongoingOperations is null) return;
+        var operations = (state.Operations ?? []).ToList();
+        if (state.ModelEstimate is { } estimate)
+        {
+            var scan = estimate.Progress;
+            var text = estimate.IsCancelling ? "正在取消测算。" : scan is null ? "正在读取对话清单。"
+                : $"已扫描 {scan.Scanned:N0} 个对话，共 {scan.Total:N0} 个。";
+            var result = estimate.Cancelled ? "测算已取消。" : estimate.FailureZhCn is { } failure ? "测算失败。" + failure
+                : estimate is { Result: { } measured } ? FormatModelEstimate(measured) : null;
+            operations.Add(new("model-estimate", "只读测算", text, scan?.Scanned, scan?.Total,
+                estimate.IsRunning && !estimate.IsCancelling, estimate.IsRunning ? null : estimate.Elapsed, result));
+        }
+
+        _idleOperations!.Visibility = operations.Any(operation => operation.IsRunning) ? Visibility.Collapsed : Visibility.Visible;
+        foreach (var operation in operations)
+        {
+            if (!_operationRows.TryGetValue(operation.Key, out var row))
+            {
+                var group = new StackPanel { Spacing = 4 };
+                var text = ModelText("");
+                var bar = new ProgressBar();
+                var cancel = new Button { Content = "取消" };
+                var key = operation.Key;
+                cancel.Click += (_, _) =>
+                {
+                    if (key == "model-estimate") _statusController.CancelModelEstimate();
+                    else _statusController.CancelOperation(key);
+                };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(cancel, "取消" + operation.NameZhCn);
+                group.Children.Add(text); group.Children.Add(bar); group.Children.Add(cancel);
+                _ongoingOperations.Children.Add(group);
+                _operationRows.Add(key, row = (text, bar, cancel));
+            }
+            var detail = operation.IsRunning ? operation.StepZhCn
+                : $"{operation.OutcomeZhCn}用时 {operation.Elapsed?.TotalSeconds:N1} 秒。";
+            SetText(row.Text, $"{operation.NameZhCn}\n{detail}");
+            row.Bar.Visibility = operation.IsRunning ? Visibility.Visible : Visibility.Collapsed;
+            row.Bar.IsIndeterminate = operation.Total is null;
+            SetProgress(row.Bar, Math.Max(1, operation.Total ?? 0), operation.Processed ?? 0);
+            row.Cancel.Visibility = operation.CanCancel ? Visibility.Visible : Visibility.Collapsed;
+        }
+        var keys = operations.Select(operation => operation.Key).ToHashSet(StringComparer.Ordinal);
+        foreach (var (key, row) in _operationRows)
+        {
+            if (row.Text.Parent is StackPanel panel)
+                panel.Visibility = keys.Contains(key) ? Visibility.Visible : Visibility.Collapsed;
+        }
     }
 
     private void RenderManualProgress(ManualProgressPresentation? presentation)
@@ -203,13 +256,12 @@ public sealed partial class MainWindow
             return;
         }
 
-        SetText(_manualStatus!, $"手动整理：{manual.StateZhCn}" +
-            (manual.ConnectionInterrupted ? "（连接中断，保留最后耐久进度）" : ""));
+        SetText(_manualStatus!, $"手动整理：{manual.StateZhCn}");
         SetProgress(_manualProgress!, manual.TargetAtStart, Math.Min(manual.DurableCompleted, manual.TargetAtStart));
         var reason = presentation!.Rate.NoProgressReasonZhCn is null ? "" : $"\n说明：{presentation.Rate.NoProgressReasonZhCn}";
         SetText(_manualCounters!, $"{manual.DurableCompleted:N0} / {manual.TargetAtStart:N0}（{presentation.Percentage:F1}%）\n" +
             $"当前速度：{FormatRate(presentation.Rate.CurrentItemsPerSecond)} · 平均速度：{FormatRate(presentation.Rate.AverageItemsPerSecond)} · ETA：{presentation.Rate.EtaZhCn}\n" +
-            $"Run-ID：{manual.RunId} · 执行者：{manual.ExecutionOwnerZhCn} · 执行权：{manual.LeaseStateZhCn}\n" +
+            $"Run-ID：{manual.RunId}\n" +
             $"已检查：{manual.Scanned:N0} · 新增候选：{manual.CandidateCreated:N0} · 更新：{manual.MemoryUpdated:N0} · 无需记录：{manual.Omitted:N0} · 失败：{manual.Failed:N0}\n" +
             $"当前 batch：{manual.CurrentBatch:N0}（每批最多 {manual.BatchSize:N0}） · 期间新增：{manual.DuringRunAdded:N0} · 当前 Pending：{manual.PendingAfter:N0} · 最后进度：{manual.LastProgressAt?.ToLocalTime():HH:mm:ss}" +
             reason);

@@ -37,7 +37,10 @@ public sealed record CanonicalConversation(
     string MachineId,
     string Coverage,
     IReadOnlyList<CanonicalMessage> Messages,
-    IReadOnlyList<CanonicalDiagnostic> Diagnostics);
+    IReadOnlyList<CanonicalDiagnostic> Diagnostics)
+{
+    public const string InternalCoverage = "internal";
+}
 
 public sealed record CanonicalBuildResult(
     string RawSnapshotId,

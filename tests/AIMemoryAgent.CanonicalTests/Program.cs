@@ -8,6 +8,8 @@ using AIMemoryAgent.Collector.OpenAI.Local;
 using AIMemoryAgent.RawArchive;
 using AIMemoryAgent.Testing;
 
+const string approvalUpdate = "The following is the Codex agent history added since your last approval assessment.";
+const string approvalRequest = "The following is the Codex agent history whose request action you are assessing.";
 var suite = new TestSuite("Canonical");
 
 suite.Add("SimpleConversationExtracted", () =>
@@ -30,6 +32,21 @@ suite.Add("MultiTurnOrderingUsesRawPosition", () =>
     Check.Equal("1,2,3,4", string.Join(",", messages.Select(x => x.Sequence)));
 });
 
+suite.Add("OpenAiBuildIgnoresOtherProvidersInSharedRawArchive", () =>
+{
+    using var f = Fixture.Create(Session("codex"), Message("user", "only Codex"));
+    var before = f.Build();
+    var foreign = Path.Combine(f.Root.Path, "chatgpt-mixed.md");
+    File.WriteAllText(foreign, "# Synthetic export\n\n### 👤 User\n");
+    new DurableRawCollector(f.Archive).CollectFile(new RawSourceDescriptor(
+        "web-export-md-v1", foreign, foreign, foreign, "foreign"));
+    var after = f.Build();
+    Check.Equal(before.RawSnapshotId, after.RawSnapshotId);
+    Check.Equal(before.RawBytes, after.RawBytes);
+    Check.Equal(0L, after.MalformedEvents);
+    Check.Equal("only Codex", after.Items.Single().Messages.Single().Body);
+});
+
 suite.Add("ReplayProducesByteIdenticalCanonicalTree", () =>
 {
     using var f = Fixture.Create(Session("t3"), Message("user", "repeat"), Message("assistant", "stable"));
@@ -39,6 +56,27 @@ suite.Add("ReplayProducesByteIdenticalCanonicalTree", () =>
     writer.WriteAll(result.Items, result.RawSnapshotId);
     var before = TreeDigest(canonical);
     writer.WriteAll(f.Build().Items, result.RawSnapshotId);
+    Check.Equal(before, TreeDigest(canonical));
+});
+
+suite.Add("UnchangedConversationDoesNotTouchStagingOrRevision", () =>
+{
+    using var f = Fixture.Create(Session("unchanged"), Message("user", "stable body"));
+    var canonical = Path.Combine(f.Root.Path, "canonical");
+    var control = Path.Combine(f.Root.Path, "control");
+    var writer = new CanonicalWriter(canonical, controlRoot: control);
+    var build = f.Build();
+    writer.WriteAll(build.Items, build.RawSnapshotId);
+    var staging = Path.Combine(canonical, ".staging");
+    Directory.SetLastWriteTimeUtc(staging, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+    var stagingTime = Directory.GetLastWriteTimeUtc(staging);
+    var revision = CorpusChangeMarker.Read(control, "canonical")!;
+    var before = TreeDigest(canonical);
+
+    writer.WriteAll(build.Items, "rawsnap_other_conversation_changed");
+
+    Check.Equal(stagingTime, Directory.GetLastWriteTimeUtc(staging));
+    Check.Equal(revision, CorpusChangeMarker.Read(control, "canonical")!);
     Check.Equal(before, TreeDigest(canonical));
 });
 
@@ -104,6 +142,36 @@ suite.Add("InternalOrchestrationContextIsDiagnosticOnly", () =>
     Check.True(diagnostic.Status.Contains("environment_context", StringComparison.Ordinal));
     Check.True(diagnostic.RawRefs.Count > 0);
     Check.Equal(0, result.InternalOrchestrationLeakage);
+});
+
+suite.Add("ApprovalReviewPrefixesAreDiagnosticOnlyInOrdinaryConversation", () =>
+{
+    foreach (var prefix in new[] { approvalUpdate, approvalRequest })
+    {
+        var prose = "合成用户正在讨论校准方案。引用的示例句是 " + prefix + "\n" + new string('字', 6000);
+        using var f = Fixture.Create(Session("approval-mixed"), Message("user", prose),
+            Message("user", "\n" + prefix + "\nSYNTHETIC_APPROVAL_HISTORY"), Message("assistant", "普通回复保留。"));
+        var conversation = f.Build().Items.Single();
+        Check.Equal("partial", conversation.Coverage);
+        Check.True(conversation.Messages.Select(message => message.Body).SequenceEqual([prose, "普通回复保留。"]));
+        var diagnostic = conversation.Diagnostics.Single();
+        Check.Equal("internal-orchestration-context", diagnostic.Kind);
+        Check.Equal("omitted-approval-review", diagnostic.Status);
+        Check.True(diagnostic.RawRefs.Count > 0);
+    }
+});
+
+suite.Add("FirstApprovalReviewUserMessageMarksWholeConversationInternal", () =>
+{
+    using var f = Fixture.Create(Session("approval-only"), Message("user", "<environment_context>synthetic</environment_context>"),
+        Message("user", approvalRequest + "\nSYNTHETIC_APPROVAL_HISTORY"),
+        Message("assistant", "合成审批回复不可见。"), Message("user", "该子会话之后的内容也不可见。"));
+    var result = f.Build();
+    var conversation = result.Items.Single();
+    Check.Equal(CanonicalConversation.InternalCoverage, conversation.Coverage);
+    Check.Equal(0, conversation.Messages.Count);
+    Check.Equal(0, result.PartialConversations);
+    Check.True(conversation.Diagnostics.Any(item => item.Status == "omitted-approval-review"));
 });
 suite.Add("LargeToolOutputIsOmitted", () =>
 {
@@ -295,7 +363,7 @@ suite.Add("OfficialSourceRemainsByteAndMetadataUnchanged", () =>
     Check.Equal(beforeWrite, File.GetLastWriteTimeUtc(f.Source));
 
     var repository = FindRepositoryRoot(AppContext.BaseDirectory);
-    var app = Path.Combine(repository, "src", "AIMemoryAgent.App", "bin", "Release", "net8.0", "AIMemoryAgent.dll");
+    var app = Path.Combine(repository, "src", "AIMemoryAgent.App", "bin", "Release", "net8.0-windows", "AIMemoryAgent.dll");
     var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, CreateNoWindow = true };
     start.ArgumentList.Add(app);
     start.ArgumentList.Add("canonical-build");

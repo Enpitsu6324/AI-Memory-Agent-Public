@@ -113,7 +113,11 @@ public sealed record ConversationRequest(
     string Query = "",
     LibrarySearchMode SearchMode = LibrarySearchMode.Exact,
     int? CenterSequence = null,
-    int WindowSize = 61);
+    int WindowSize = 61,
+    ConversationBlockAnchor? FocusBlock = null);
+
+public sealed record ConversationBlockAnchor(int Number, string SourceHash);
+public sealed record ConversationBlockHighlight(int Start, int Length);
 public enum ConversationMatchDirection
 {
     Previous = -1,
@@ -137,7 +141,8 @@ public sealed record ConversationMessageView(
     bool IsFocus,
     bool IsMatch,
     string SourceHash,
-    IReadOnlyList<string> RawReferences);
+    IReadOnlyList<string> RawReferences,
+    ConversationBlockHighlight? BlockHighlight = null);
 
 public sealed record RelatedMemoryView(
     string MemoryId,
@@ -176,7 +181,14 @@ public sealed record LibraryRecordView(
     string? FocusMessageId,
     string? MemoryId,
     string SourceHash,
-    IReadOnlyList<string> RawReferences);
+    IReadOnlyList<string> RawReferences,
+    VaultSourceView? VaultSource = null,
+    IReadOnlyList<MemoryConflictChoice>? ConflictChoices = null,
+    ConversationBlockAnchor? FocusBlock = null);
+
+public sealed record VaultSourceView(string Label, string Title, string Excerpt, bool IsRemote);
+public sealed record MemoryConflictChoice(string ContentHash, string Statement, string Status, DateTime CreatedUtc, string MachineId);
+public sealed record MemoryConflictRequest(string MemoryId, string SelectedHash, IReadOnlyList<string> ExpectedManualHeads);
 
 public sealed record SearchIndexStatus(
     bool Exists,
@@ -267,11 +279,19 @@ public sealed record ProductSettings(
     int MaximumMemoryPressurePercent = 85,
     bool DetectHeavyProcesses = true,
     int ManualRunItemBudget = 250,
-    int ActiveUserBatchSize = 5);
+    int ActiveUserBatchSize = 5,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? WebExportDirectory = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    bool? CloseToTray = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? VaultRoot = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    ModelExtractionOptions? ModelExtraction = null);
 
 public static class ProductSettingsDefaults
 {
-    public const int CurrentSchemaVersion = 3;
+    public const int CurrentSchemaVersion = 7;
     public static IReadOnlyList<string> HeavyProcessNames { get; } = new[]
     {
         "UnrealEditor", "ShaderCompileWorker", "UnrealBuildTool", "cl", "link", "MSBuild", "Blender"
@@ -310,21 +330,43 @@ public sealed record ExtractionControlView(
     string CurrentTaskZhCn = "未运行",
     bool CanStopManual = false,
     ManualRunProgressView? ManualRun = null,
-    AgentIpcHealthView? AgentIpc = null,
-    string ExecutionOwnerZhCn = "无",
-    string LeaseStateZhCn = "未持有",
     AutoExtractionProgressView? AutoProgress = null,
-    DurableQueueSnapshotView? PendingSnapshot = null);
+    DurableQueueSnapshotView? PendingSnapshot = null,
+    BackgroundMaintenanceView? BackgroundMaintenance = null,
+    ModelRunProgress? ModelRun = null);
+
+public sealed record BackgroundMaintenanceView(bool IsRunning, DateTime? LastCompletedUtc, string? ErrorCode);
+
+public sealed record LibraryOperationProgress(string Key, string NameZhCn, string StepZhCn, int? Processed = null,
+    int? Total = null, bool CanCancel = false, TimeSpan? Elapsed = null, string? OutcomeZhCn = null)
+{
+    public const string VaultSwitch = "vault-switch";
+    public const string MemoryMigration = "memory-migration";
+    public const string IndexRebuild = "index-rebuild";
+    public bool IsRunning => Elapsed is null;
+}
 
 public sealed record DurableQueueSnapshotView(
     int CurrentPending,
     DateTime ObservedUtc);
 
+public enum StartupRegistrationState
+{
+    Unknown,
+    Disabled,
+    Enabled,
+    DisabledByUser,
+    DisabledByPolicy,
+    EnabledByPolicy
+}
+
 public sealed record StartupRegistrationView(
     bool Enabled,
     bool Registered,
     string StatusZhCn,
-    string? ErrorCode);
+    string? ErrorCode,
+    StartupRegistrationState State = StartupRegistrationState.Unknown,
+    bool CanChange = true);
 
 public sealed record ExtractionBatchView(
     int PendingBefore,
@@ -375,12 +417,7 @@ public sealed record ManualRunProgressView(
     int DuringRunAdded,
     string? BlockedReason,
     TimeSpan Elapsed,
-    string IpcStateZhCn = "IPC 状态未知",
     DateTime? LastProgressAt = null,
-    bool ConnectionInterrupted = false,
-    string ExecutionOwnerZhCn = "无",
-    string LeaseStateZhCn = "未持有",
-    bool IsStalled = false,
     int Obsolete = 0,
     ExtractionFailureView? FailureDetail = null)
 {
@@ -407,25 +444,8 @@ public sealed record AutoExtractionProgressView(
     string? BlockedReason,
     TimeSpan Elapsed,
     DateTime? LastProgressAt = null,
-    bool ConnectionInterrupted = false,
     int Obsolete = 0,
     ExtractionFailureView? FailureDetail = null);
-
-public sealed record AgentIpcHealthView(
-    bool AgentProcessAlive,
-    bool AgentIpcReady,
-    bool AgentProtocolCompatible,
-    bool AgentHeartbeatFresh,
-    int? AgentProcessId,
-    int? AgentProtocolVersion,
-    DateTime? LastReadyUtc,
-    string StateZhCn,
-    string? ErrorCode,
-    bool AgentExecutablePresent = true,
-    bool UnexpectedTerminationSuspected = false,
-    string? RecoveryStateZhCn = null,
-    int RecoveryAttempts = 0,
-    DateTime? NextRecoveryAttemptUtc = null);
 
 public sealed record UserOperationResult(
     bool Succeeded,
@@ -445,8 +465,8 @@ public interface IMemoryQueryService
 public interface ISearchIndexAdmin
 {
     ValueTask<SearchIndexStatus> GetIndexStatusAsync(CancellationToken cancellationToken = default);
-    ValueTask<IndexUpdateResult> ReconcileIndexAsync(CancellationToken cancellationToken = default);
-    ValueTask<IndexRebuildResult> RebuildIndexAsync(CancellationToken cancellationToken = default);
+    ValueTask<IndexUpdateResult> ReconcileIndexAsync(CancellationToken cancellationToken = default, Action<int, int>? progress = null);
+    ValueTask<IndexRebuildResult> RebuildIndexAsync(CancellationToken cancellationToken = default, Action<int, int>? progress = null);
 }
 
 public interface IProductControlGateway
@@ -464,6 +484,24 @@ public interface IProductControlGateway
     ValueTask<UserOperationResult> SetStartupRegistrationAsync(bool enabled, CancellationToken cancellationToken = default);
 }
 
-public interface IAIMemoryLibraryGateway : IMemoryQueryService, ISearchIndexAdmin, IProductControlGateway
+public sealed record CloudTokenPrices(decimal Input = 2m, decimal Cached = 0.10m, decimal Output = 10m,
+    decimal LongInput = 4m, decimal LongCached = 0.20m, decimal LongOutput = 15m);
+
+public sealed record CloudApiKeyStatus(bool Configured, string? LastFour = null, string? ErrorCode = null);
+
+public interface IAIMemoryLibraryGateway : IMemoryQueryService, ISearchIndexAdmin, IProductControlGateway, ICandidateReviewService
 {
+    IReadOnlyList<LibraryOperationProgress> GetOperationProgress();
+    void CancelOperation(string key);
+    ValueTask<UserOperationResult> ResolveMemoryConflictAsync(MemoryConflictRequest request, CancellationToken cancellationToken = default);
+    ValueTask<UserOperationResult> MigrateMemoryAsync(string vaultRoot, CancellationToken cancellationToken = default);
+    ValueTask<UserOperationResult> SetCloudApiKeyAsync(string key, CancellationToken cancellationToken = default);
+    ValueTask<UserOperationResult> ClearCloudApiKeyAsync(CancellationToken cancellationToken = default);
+    ValueTask<CloudApiKeyStatus> GetCloudApiKeyStatusAsync(CancellationToken cancellationToken = default);
+    ValueTask<string?> GetModelPromptRulesVersionAsync(CancellationToken cancellationToken = default);
+    ValueTask<UserOperationResult> TestModelConnectionAsync(CancellationToken cancellationToken = default);
+    ValueTask<ModelExtractionStatus> GetModelExtractionStatusAsync(CancellationToken cancellationToken = default);
+    ValueTask<ModelExtractionEstimate> EstimateModelExtractionAsync(ModelExtractionOptions? options = null,
+        CancellationToken cancellationToken = default, string? vaultRoot = null, IProgress<ModelEstimateProgress>? progress = null);
+    ValueTask<IReadOnlyList<ProductHealthComponent>> GetSourceCoverageAsync(CancellationToken cancellationToken = default);
 }

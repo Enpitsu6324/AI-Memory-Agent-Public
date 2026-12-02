@@ -1,0 +1,9 @@
+{
+  "category": "uncertainty",
+  "remember": ["周六试印", "日期还没定"],
+  "avoid": ["确定周六", "已经定在周六", "建议核实"],
+  "sensitive": [],
+  "duplicate": [],
+  "supersede": [],
+  "suggest": []
+}

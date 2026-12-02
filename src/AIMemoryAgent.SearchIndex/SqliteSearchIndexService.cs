@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using AIMemoryAgent.Access;
+using AIMemoryAgent.MemoryCore;
 using Microsoft.Data.Sqlite;
 
 namespace AIMemoryAgent.SearchIndex;
@@ -15,16 +16,23 @@ public sealed partial class SqliteSearchIndexService : IMemoryQueryService, ISea
     private readonly MarkdownCorpusScanner _scanner;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
-    public SqliteSearchIndexService(string indexRoot, string canonicalRoot, string memoryRoot)
+    public SqliteSearchIndexService(string indexRoot, string canonicalRoot, string vaultRoot)
+        : this(indexRoot, canonicalRoot, new VaultMemoryStore(vaultRoot, indexRoot)) { }
+
+    private SqliteSearchIndexService(string indexRoot, string canonicalRoot, VaultMemoryStore vault)
+        : this(indexRoot, canonicalRoot, () => vault) { }
+
+    public SqliteSearchIndexService(string indexRoot, string canonicalRoot, Func<VaultMemoryStore> vault)
     {
         _root = Path.GetFullPath(indexRoot);
         _indexPath = Path.Combine(_root, "library-index-v1.sqlite");
         _writerLockPath = Path.Combine(_root, "index-writer-v1.lock");
-        _scanner = new MarkdownCorpusScanner(canonicalRoot, memoryRoot);
+        _scanner = new MarkdownCorpusScanner(canonicalRoot, vault);
         Directory.CreateDirectory(_root);
     }
 
     public string IndexPath => _indexPath;
+    public IReadOnlyList<VaultDiagnostic> VaultDiagnostics => _scanner.VaultDiagnostics;
 
     public ValueTask<SearchCapabilities> GetSearchCapabilitiesAsync(CancellationToken cancellationToken = default) =>
         ValueTask.FromResult(new SearchCapabilities(
@@ -60,12 +68,13 @@ public sealed partial class SqliteSearchIndexService : IMemoryQueryService, ISea
         }
     }
 
-    public async ValueTask<IndexUpdateResult> ReconcileIndexAsync(CancellationToken cancellationToken = default)
+    public async ValueTask<IndexUpdateResult> ReconcileIndexAsync(CancellationToken cancellationToken = default,
+        Action<int, int>? progress = null)
     {
         var status = await GetIndexStatusAsync(cancellationToken).ConfigureAwait(false);
         if (!status.Exists)
         {
-            var rebuilt = await RebuildIndexAsync(cancellationToken).ConfigureAwait(false);
+            var rebuilt = await RebuildIndexAsync(cancellationToken, progress).ConfigureAwait(false);
             return new IndexUpdateResult(
                 rebuilt.Status.IndexedMessages + rebuilt.Status.IndexedMemories + rebuilt.Status.IndexedProjectRecords,
                 0,
@@ -84,7 +93,7 @@ public sealed partial class SqliteSearchIndexService : IMemoryQueryService, ISea
             using var writerLock = TryAcquireWriterLock()
                 ?? throw new SearchIndexException("INDEX_BUSY", "搜索索引正在由另一个进程更新，请稍后重试。");
             var watch = Stopwatch.StartNew();
-            var update = await UpdateDatabaseAsync(_indexPath, cancellationToken).ConfigureAwait(false);
+            var update = await UpdateDatabaseAsync(_indexPath, cancellationToken, progress).ConfigureAwait(false);
             var current = await GetIndexStatusAsync(cancellationToken).ConfigureAwait(false);
             return new IndexUpdateResult(update.Added, update.Updated, update.Removed, update.Unchanged, current, watch.Elapsed);
         }
@@ -94,7 +103,8 @@ public sealed partial class SqliteSearchIndexService : IMemoryQueryService, ISea
         }
     }
 
-    public async ValueTask<IndexRebuildResult> RebuildIndexAsync(CancellationToken cancellationToken = default)
+    public async ValueTask<IndexRebuildResult> RebuildIndexAsync(CancellationToken cancellationToken = default,
+        Action<int, int>? progress = null)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         string? temporary = null;
@@ -104,7 +114,7 @@ public sealed partial class SqliteSearchIndexService : IMemoryQueryService, ISea
                 ?? throw new SearchIndexException("INDEX_BUSY", "搜索索引正在由另一个进程更新，请稍后重试。");
             var watch = Stopwatch.StartNew();
             temporary = Path.Combine(_root, $"library-index-v1.{Guid.NewGuid():N}.rebuild");
-            var update = await UpdateDatabaseAsync(temporary, cancellationToken).ConfigureAwait(false);
+            var update = await UpdateDatabaseAsync(temporary, cancellationToken, progress).ConfigureAwait(false);
             await CheckpointAsync(temporary, cancellationToken).ConfigureAwait(false);
             SqliteConnection.ClearAllPools();
             ReplaceDisposableIndex(temporary);
@@ -119,7 +129,7 @@ public sealed partial class SqliteSearchIndexService : IMemoryQueryService, ISea
         }
     }
 
-    private async Task<UpdateSummary> UpdateDatabaseAsync(string path, CancellationToken cancellationToken)
+    private async Task<UpdateSummary> UpdateDatabaseAsync(string path, CancellationToken cancellationToken, Action<int, int>? progress)
     {
         await using var connection = OpenConnection(path, readOnly: false);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -134,7 +144,7 @@ public sealed partial class SqliteSearchIndexService : IMemoryQueryService, ISea
         var unchanged = 0;
         var latestSource = DateTime.UnixEpoch;
         using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach (var document in _scanner.Scan())
+        foreach (var document in _scanner.Scan(progress, cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
             latestSource = document.UpdatedUtc > latestSource ? document.UpdatedUtc : latestSource;

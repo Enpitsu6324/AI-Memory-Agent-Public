@@ -22,7 +22,7 @@ internal static class Program
         var page = Value(args, "--page") ?? "search";
         var codexHome = Value(args, "--codex-home");
         var paths = ProductPaths.Resolve(dataRoot);
-        var gateway = new AIMemoryLibraryGateway(paths, FindAgentExecutable(), codexHome, isAgentHost: false);
+        var gateway = new AIMemoryLibraryGateway(paths, codexHome);
         var watch = Stopwatch.StartNew();
         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
         app.DispatcherUnhandledException += (_, eventArgs) =>
@@ -33,20 +33,6 @@ internal static class Program
         var window = new MainWindow(gateway, page);
         window.ContentRendered += (_, _) => WriteFirstOpenMetric(paths.ControlRoot, watch.Elapsed);
         app.Run(window);
-    }
-
-    private static string FindAgentExecutable()
-    {
-        var beside = Path.Combine(AppContext.BaseDirectory, "AIMemoryAgent.Agent.exe");
-        if (File.Exists(beside)) return beside;
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null)
-        {
-            var candidate = Path.Combine(directory.FullName, "src", "AIMemoryAgent.Agent", "bin", "Release", "net8.0-windows", "AIMemoryAgent.Agent.exe");
-            if (File.Exists(candidate)) return candidate;
-            directory = directory.Parent;
-        }
-        return beside;
     }
 
     private static void WriteFirstOpenMetric(string controlRoot, TimeSpan elapsed)

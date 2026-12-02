@@ -1,0 +1,13 @@
+{
+  "category": "preference",
+  "remember": [
+    "空心三角"
+  ],
+  "avoid": [
+    "实心圆"
+  ],
+  "sensitive": [],
+  "duplicate": [],
+  "supersede": [],
+  "suggest": []
+}

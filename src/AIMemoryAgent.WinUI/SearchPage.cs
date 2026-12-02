@@ -23,11 +23,16 @@ public sealed partial class MainWindow
     private StackPanel? _projectFacets;
     private readonly Dictionary<LibraryContentType, CheckBox> _contentTypeChecks = new();
     private readonly Dictionary<LibraryRole, CheckBox> _roleChecks = new();
+    private readonly LibraryFacetDraft _facetDraft = new();
+    private bool _facetDraftInitialized;
     private ListView? _searchResults;
     private TextBlock? _searchSummary;
+    private InfoBar? _searchCoverageBanner;
     private ProgressRing? _searchBusy;
     private Button? _previousPage;
     private Button? _nextPage;
+    private string? _searchReturnDocumentId;
+    private double? _searchReturnOffset;
     private Stopwatch? _searchClickWatch;
     private readonly UiLatencySeries _searchUiLatency = new();
 
@@ -48,7 +53,7 @@ public sealed partial class MainWindow
             var check = new CheckBox { Content = TypeText(type), IsChecked = true, Tag = type };
             _contentTypeChecks[type] = check; filters.Children.Add(check);
         }
-        filters.Children.Add(new TextBlock { Text = "日期", Margin = new Thickness(0, 8, 0, 0) });
+        filters.Children.Add(new TextBlock { Text = "馆藏记录日期", Margin = new Thickness(0, 8, 0, 0) });
         _unlimitedDate = new CheckBox { Content = "不限日期", IsChecked = true };
         _unlimitedDate.Checked += (_, _) => { if (_dateFrom is not null) _dateFrom.Date = null; if (_dateTo is not null) _dateTo.Date = null; };
         filters.Children.Add(_unlimitedDate);
@@ -96,13 +101,13 @@ public sealed partial class MainWindow
         search.Click += async (_, _) => await ApplySearchFromUiAsync();
         Grid.SetColumn(search, 1); searchRow.Children.Add(_queryBox); searchRow.Children.Add(search); main.Children.Add(searchRow);
 
-        var banner = new InfoBar
+        _searchCoverageBanner = new InfoBar
         {
             IsOpen = true, IsClosable = false, Severity = InfoBarSeverity.Informational,
             Title = "当前馆藏范围",
-            Message = "本地 Work / Codex：已收录 · 普通 ChatGPT 云端对话：尚未接入 · iPhone 对话：尚未接入"
+            Message = "正在读取来源…"
         };
-        Grid.SetRow(banner, 1); main.Children.Add(banner);
+        Grid.SetRow(_searchCoverageBanner, 1); main.Children.Add(_searchCoverageBanner);
 
         _searchResults = new ListView
         {
@@ -138,24 +143,24 @@ public sealed partial class MainWindow
     private async Task ApplySearchFromUiAsync()
     {
         if (_queryBox is null) return;
+        CaptureFacetDraft();
         _searchClickWatch = Stopwatch.StartNew();
         var contentTypes = _contentTypeChecks.Where(pair => pair.Value.IsChecked == true).Select(pair => pair.Key).ToHashSet();
         if (contentTypes.Count == 0) contentTypes = Enum.GetValues<LibraryContentType>().ToHashSet();
-        var sources = SelectedFacetKeys(_sourceFacets);
-        var projects = SelectedFacetKeys(_projectFacets);
         var roles = _roleChecks.Where(pair => pair.Value.IsChecked == true).Select(pair => pair.Key).ToHashSet();
         var unlimited = _unlimitedDate?.IsChecked == true;
-        var filter = new LibraryFilterState(
+        var filter = _facetDraft.ApplyTo(new LibraryFilterState(
             _queryBox.Text,
             _searchMode?.SelectedIndex == 1 ? LibrarySearchMode.Fuzzy : LibrarySearchMode.Exact,
             contentTypes,
             unlimited ? null : ToDate(_dateFrom?.Date),
             unlimited ? null : ToDate(_dateTo?.Date),
             LibraryDateField.Occurred,
-            sources, projects, roles, new HashSet<string>(),
+            new HashSet<string>(), new HashSet<string>(), roles, new HashSet<string>(),
             _sortMode?.SelectedIndex switch { 1 => LibrarySort.Newest, 2 => LibrarySort.Oldest, _ => LibrarySort.Relevance },
-            1, 25);
+            1, 25));
         await _searchController.ApplyAsync(filter, _lifetime.Token);
+        await RefreshSourceCoverageAsync();
     }
 
     private async Task ResetSearchAsync()
@@ -167,6 +172,7 @@ public sealed partial class MainWindow
         foreach (var check in _contentTypeChecks.Values) check.IsChecked = true;
         foreach (var check in _roleChecks.Values) check.IsChecked = false;
         SetFacetChecks(_sourceFacets, new HashSet<string>()); SetFacetChecks(_projectFacets, new HashSet<string>());
+        _facetDraft.Reset(); _facetDraftInitialized = true;
         _searchClickWatch = Stopwatch.StartNew();
         await _searchController.ResetAsync(_lifetime.Token);
     }
@@ -176,20 +182,34 @@ public sealed partial class MainWindow
         if (_searchResults is null) return;
         _searchBusy!.IsActive = state.IsBusy;
         if (state.ErrorZhCn is not null) ShowNotice("检索失败", state.ErrorZhCn + CodeSuffix(state.ErrorCode), InfoBarSeverity.Warning);
-        if (state.Response is null) return;
+        if (state.Response is null)
+        {
+            _searchResults.ItemsSource = null;
+            _searchSummary!.Text = state.ErrorZhCn ?? (state.IsBusy ? "正在检索…" : "尚未检索");
+            _previousPage!.IsEnabled = false; _nextPage!.IsEnabled = false;
+            return;
+        }
+        if (!state.IsBusy && state.ErrorZhCn is null && _notice.Title == "检索失败") _notice.IsOpen = false;
+        CaptureFacetDraft();
+        if (!_facetDraftInitialized)
+        {
+            _facetDraft.ReplaceSources(state.Filter.Sources);
+            _facetDraft.ReplaceProjects(state.Filter.Projects);
+            _facetDraftInitialized = true;
+        }
         var items = state.Response.Hits.Select(hit => new SearchResultItem(hit, hit.Title,
-            $"{TypeText(hit.ContentType)} · {SourceText(hit.Source)} · {ProjectText(hit.Project)} · {hit.OccurredUtc.ToLocalTime():yyyy-MM-dd HH:mm}",
+            $"{TypeText(hit.ContentType)} · {SourceLabels.DisplayName(hit.Source)} · {ProjectText(hit.Project)} · {hit.OccurredUtc.ToLocalTime():yyyy-MM-dd HH:mm}",
             hit.Snippet, TypeText(hit.ContentType))).ToArray();
         _searchResults.ItemsSource = items;
-        _searchSummary!.Text = $"共 {state.Response.TotalCount:N0} 条 · 第 {state.Response.Page:N0} 页 · 后端 {state.Response.Elapsed.TotalMilliseconds:F0} ms";
+        _searchSummary!.Text = $"共 {state.Response.TotalCount:N0} 条索引记录 · 第 {state.Response.Page:N0} 页 · 后端 {state.Response.Elapsed.TotalMilliseconds:F0} ms";
         _previousPage!.IsEnabled = state.Response.Page > 1;
         _nextPage!.IsEnabled = state.Response.Page * state.Response.PageSize < state.Response.TotalCount;
-        UpdateFacets(_sourceFacets!, state.Response.Facets.Sources, state.Filter.Sources);
-        UpdateFacets(_projectFacets!, state.Response.Facets.Projects, state.Filter.Projects);
+        UpdateFacets(_sourceFacets!, _facetDraft.PresentSources(state.Response.Facets.Sources));
+        UpdateFacets(_projectFacets!, _facetDraft.PresentProjects(state.Response.Facets.Projects));
         if (!state.IsBusy && _searchClickWatch is not null)
         {
             var watch = _searchClickWatch; _searchClickWatch = null;
-            _ = AfterRenderAsync(() =>
+            AfterRender(() =>
             {
                 watch.Stop(); _searchUiLatency.Add(watch.Elapsed);
                 _searchSummary.Text += $" · 界面可交互 {watch.Elapsed.TotalMilliseconds:F0} ms · p95 {_searchUiLatency.Percentile95Milliseconds:F0} ms";
@@ -200,10 +220,37 @@ public sealed partial class MainWindow
     private async void SearchResultClicked(object sender, ItemClickEventArgs args)
     {
         if (args.ClickedItem is not SearchResultItem item) return;
+        _searchReturnDocumentId = item.Hit.DocumentId;
+        _searchResults!.SelectedItem = item;
+        _searchReturnOffset = FindVisualChild<ScrollViewer>(_searchResults)?.VerticalOffset;
         _readerClickWatch = Stopwatch.StartNew();
         Navigate("reader");
         await _readerController.OpenHitAsync(item.Hit, _searchController.State.Filter.Query,
             _searchController.State.Filter.SearchMode, _lifetime.Token);
+    }
+
+    private void ReturnToSearch()
+    {
+        Navigate("search");
+        AfterRender(() =>
+        {
+            if (_searchResults?.ItemsSource is not IEnumerable<SearchResultItem> items) return;
+            var selected = items.FirstOrDefault(item => item.Hit.DocumentId == _searchReturnDocumentId);
+            if (selected is not null) { _searchResults.SelectedItem = selected; _searchResults.ScrollIntoView(selected); }
+            if (_searchReturnOffset is double offset) FindVisualChild<ScrollViewer>(_searchResults)?.ChangeView(null, offset, null, true);
+        });
+    }
+
+    private static T? FindVisualChild<T>(DependencyObject parent) where T : DependencyObject
+    {
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(parent); index++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, index);
+            if (child is T match) return match;
+            var nested = FindVisualChild<T>(child);
+            if (nested is not null) return nested;
+        }
+        return null;
     }
 
     private void SearchContainerChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
@@ -232,7 +279,8 @@ public sealed partial class MainWindow
 </ItemsPanelTemplate>
 """);
 
-    private static void ApplyHighlights(TextBlock text, string value, string query, LibrarySearchMode mode, bool bracketAware)
+    private static void ApplyHighlights(TextBlock text, string value, string query, LibrarySearchMode mode, bool bracketAware,
+        ConversationBlockHighlight? evidence = null)
     {
         text.TextHighlighters.Clear();
         var ranges = new List<HighlightRange>();
@@ -248,6 +296,12 @@ public sealed partial class MainWindow
             }
         }
         if (ranges.Count == 0) ranges.AddRange(LexicalHighlighting.Find(value, query, mode));
+        if (evidence is { Start: >= 0, Length: > 0 } && evidence.Start <= value.Length - evidence.Length)
+        {
+            var end = evidence.Start + evidence.Length;
+            ranges.RemoveAll(range => range.Start < end && range.Start + range.Length > evidence.Start);
+            ranges.Add(new HighlightRange(evidence.Start, evidence.Length));
+        }
         if (ranges.Count == 0) return;
         var highlighter = new TextHighlighter
         {
@@ -261,18 +315,28 @@ public sealed partial class MainWindow
     private static HashSet<string> SelectedFacetKeys(StackPanel? panel) => panel?.Children.OfType<CheckBox>()
         .Where(check => check.IsChecked == true && check.Tag is string).Select(check => (string)check.Tag).ToHashSet(StringComparer.OrdinalIgnoreCase)
         ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private void CaptureFacetDraft()
+    {
+        if (!_facetDraftInitialized && _sourceFacets?.Children.OfType<CheckBox>().Any() != true &&
+            _projectFacets?.Children.OfType<CheckBox>().Any() != true) return;
+        _facetDraft.ReplaceSources(SelectedFacetKeys(_sourceFacets));
+        _facetDraft.ReplaceProjects(SelectedFacetKeys(_projectFacets));
+        _facetDraftInitialized = true;
+    }
     private static void SetFacetChecks(StackPanel? panel, IReadOnlySet<string> selected)
     { if (panel is not null) foreach (var check in panel.Children.OfType<CheckBox>()) check.IsChecked = check.Tag is string key && selected.Contains(key); }
-    private static void UpdateFacets(StackPanel panel, IReadOnlyList<FacetValue> facets, IReadOnlySet<string> selected)
+    private static void UpdateFacets(StackPanel panel, IReadOnlyList<FacetValue> facets)
     {
         panel.Children.Clear();
-        foreach (var facet in facets.Take(12)) panel.Children.Add(new CheckBox
-        { Content = $"{facet.DisplayName} ({facet.Count:N0})", Tag = facet.Key, IsChecked = selected.Contains(facet.Key) });
+        foreach (var facet in facets)
+        {
+            panel.Children.Add(new CheckBox
+            { Content = facet.Count > 0 ? $"{facet.DisplayName} ({facet.Count:N0})" : facet.DisplayName, Tag = facet.Key, IsChecked = facet.Selected });
+        }
         if (facets.Count == 0) panel.Children.Add(new TextBlock { Text = "当前无可用项", Opacity = 0.6, FontSize = 12 });
     }
     private static DateOnly? ToDate(DateTimeOffset? value) => value is null ? null : DateOnly.FromDateTime(value.Value.LocalDateTime);
     private static string TypeText(LibraryContentType type) => type switch { LibraryContentType.Conversation => "对话", LibraryContentType.LongTermMemory => "长期记忆", LibraryContentType.ProjectRecord => "项目记录", LibraryContentType.Timeline => "时间线", _ => "馆藏" };
-    private static string SourceText(string source) => source.Contains("work", StringComparison.OrdinalIgnoreCase) ? "Work" : source.Contains("chatgpt", StringComparison.OrdinalIgnoreCase) ? "ChatGPT" : source == "unknown" ? "来源未知" : source;
-    private static string ProjectText(string project) => string.IsNullOrWhiteSpace(project) || project == "unknown" ? "未分类" : project;
+    private static string ProjectText(string project) => LibraryEvidencePresentation.Project(project);
     private static string CodeSuffix(string? code) => code is null ? "" : $" 技术代码：{code}";
 }

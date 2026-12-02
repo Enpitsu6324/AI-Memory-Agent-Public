@@ -8,6 +8,7 @@ Direct dependencies include:
 
 - Microsoft.Data.Sqlite 10.0.11 — MIT
 - Microsoft.WindowsAppSDK 2.4.0 — Microsoft license terms included with the package
+- System.Security.Cryptography.ProtectedData 8.0.0 — MIT
 
 Transitive dependencies and their exact versions are recorded in the lock files.
 Review their applicable notices before redistributing a compiled build.

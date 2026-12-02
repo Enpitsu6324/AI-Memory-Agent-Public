@@ -33,7 +33,7 @@ public sealed class RawSnapshotReader
         _layout = new ArchiveLayout(archiveRoot);
     }
 
-    public PinnedRawSnapshot Pin()
+    public PinnedRawSnapshot Pin(string? provider = null)
     {
         if (!Directory.Exists(_layout.ManifestsRoot))
         {
@@ -42,6 +42,7 @@ public sealed class RawSnapshotReader
 
         var manifests = Directory.EnumerateFiles(_layout.ManifestsRoot, "*.json", SearchOption.AllDirectories)
             .Select(ReadManifest)
+            .Where(item => provider is null || item.Provider == provider)
             .OrderBy(item => item.PathTag, StringComparer.Ordinal)
             .ThenBy(item => item.Generation)
             .ThenBy(item => item.StartOffset)

@@ -9,11 +9,13 @@ public sealed class CanonicalWriter
     private static readonly UTF8Encoding Utf8 = new(false);
     private readonly string _root;
     private readonly ICanonicalCommitObserver _observer;
+    private readonly string? _controlRoot;
 
-    public CanonicalWriter(string canonicalRoot, ICanonicalCommitObserver? observer = null)
+    public CanonicalWriter(string canonicalRoot, ICanonicalCommitObserver? observer = null, string? controlRoot = null)
     {
         _root = Path.GetFullPath(canonicalRoot);
         _observer = observer ?? NoOpCanonicalCommitObserver.Instance;
+        _controlRoot = controlRoot;
     }
 
     public void Recover()
@@ -45,17 +47,24 @@ public sealed class CanonicalWriter
                 Directory.Move(transaction.Backup, transaction.Target);
             }
 
+            MarkChanged();
             File.Delete(path);
         }
     }
 
-    public void WriteAll(IEnumerable<CanonicalConversation> conversations, string rawSnapshotId)
+    public void WriteAll(IEnumerable<CanonicalConversation> conversations, string rawSnapshotId,
+        Action<int, int>? progress = null, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var corpusLock = CanonicalCorpusLock.AcquireWrite(_root);
         RecoverCore();
-        foreach (var conversation in conversations.OrderBy(item => item.ConversationId, StringComparer.Ordinal))
+        var ordered = conversations.OrderBy(item => item.ConversationId, StringComparer.Ordinal).ToArray();
+        progress?.Invoke(0, ordered.Length);
+        for (var index = 0; index < ordered.Length; index++)
         {
-            WriteConversationCore(conversation, rawSnapshotId);
+            cancellationToken.ThrowIfCancellationRequested();
+            WriteConversationCore(ordered[index], rawSnapshotId);
+            progress?.Invoke(index + 1, ordered.Length);
         }
     }
 
@@ -70,26 +79,33 @@ public sealed class CanonicalWriter
     {
         var folder = "conv_" + HashText(conversation.ConversationId)[..24];
         var target = Path.Combine(_root, "conversations", folder);
-        var stage = Path.Combine(_root, ".staging", folder + "-" + Guid.NewGuid().ToString("N"));
-        var backup = Path.Combine(_root, ".recovery", folder + "-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(stage);
-        WriteConversationTree(stage, conversation, rawSnapshotId);
-
+        var files = RenderFiles(conversation);
         if (Directory.Exists(target))
         {
             var integrity = new CanonicalIntegrityVerifier().VerifyConversation(target);
             if (!integrity.Passed)
             {
-                DeleteDirectory(stage);
                 throw new InvalidDataException("Existing Canonical conversation was modified or corrupted; automatic overwrite refused.");
             }
 
-            if (TreesEqual(stage, target))
+            var manifest = File.ReadAllBytes(Path.Combine(target, "integrity.manifest"));
+            const string snapshotPrefix = "Raw-Snapshot-ID: ";
+            var snapshotLine = Utf8.GetString(manifest).Split('\n')
+                .FirstOrDefault(line => line.StartsWith(snapshotPrefix, StringComparison.Ordinal));
+            // An unchanged conversation remains attributable to the snapshot that last changed it.
+            if (snapshotLine is not null
+                && manifest.AsSpan().SequenceEqual(Utf8.GetBytes(RenderManifest(files, snapshotLine[snapshotPrefix.Length..])))
+                && Directory.EnumerateFiles(target, "*", SearchOption.AllDirectories).Count() == files.Count + 1)
             {
-                DeleteDirectory(stage);
                 return;
             }
         }
+
+        var stage = Path.Combine(_root, ".staging", folder + "-" + Guid.NewGuid().ToString("N"));
+        var backup = Path.Combine(_root, ".recovery", folder + "-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(stage, "messages"));
+        foreach (var file in files) WriteDurable(Path.Combine(stage, file.Path), file.Content);
+        WriteDurable(Path.Combine(stage, "integrity.manifest"), RenderManifest(files, rawSnapshotId));
 
         Directory.CreateDirectory(Path.Combine(_root, ".transactions"));
         var transactionPath = Path.Combine(_root, ".transactions", folder + ".json");
@@ -105,49 +121,46 @@ public sealed class CanonicalWriter
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         Directory.Move(stage, target);
         _observer.OnBoundary(CanonicalCommitBoundary.AfterNewConversationCommitted, conversation.ConversationId);
+        MarkChanged();
         DeleteDirectory(backup);
         File.Delete(transactionPath);
     }
 
-    private static void WriteConversationTree(string root, CanonicalConversation conversation, string rawSnapshotId)
+    private void MarkChanged()
     {
-        var messages = Path.Combine(root, "messages");
-        var diagnostics = Path.Combine(root, "diagnostics");
-        Directory.CreateDirectory(messages);
-        if (conversation.Diagnostics.Count > 0) Directory.CreateDirectory(diagnostics);
+        if (_controlRoot is not null) CorpusChangeMarker.Mark(_controlRoot, "canonical");
+    }
 
-        WriteDurable(Path.Combine(root, "conversation.md"), RenderConversation(conversation));
+    private static List<(string Path, string Content)> RenderFiles(CanonicalConversation conversation)
+    {
+        var files = new List<(string Path, string Content)> { ("conversation.md", RenderConversation(conversation)) };
         foreach (var message in conversation.Messages.OrderBy(item => item.Sequence))
         {
-            WriteDurable(
-                Path.Combine(messages, $"{message.Sequence:D6}_{message.Role}.md"),
-                RenderMessage(message));
+            files.Add(($"messages/{message.Sequence:D6}_{message.Role}.md", RenderMessage(message)));
         }
 
         foreach (var diagnostic in conversation.Diagnostics.OrderBy(item => item.Sequence))
         {
-            WriteDurable(
-                Path.Combine(diagnostics, $"{diagnostic.Sequence:D6}_{diagnostic.Kind}.md"),
-                RenderDiagnostic(diagnostic));
+            files.Add(($"diagnostics/{diagnostic.Sequence:D6}_{diagnostic.Kind}.md", RenderDiagnostic(diagnostic)));
         }
 
-        var files = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
-            .Select(path => (Path: path, Relative: Path.GetRelativePath(root, path).Replace('\\', '/')))
-            .OrderBy(item => item.Relative, StringComparer.Ordinal)
-            .ToArray();
+        return files;
+    }
+
+    private static string RenderManifest(List<(string Path, string Content)> files, string rawSnapshotId)
+    {
         var manifest = new StringBuilder()
             .AppendLine("AIMEM-CANONICAL-INTEGRITY v1")
             .AppendLine("Schema-Version: 1")
             .AppendLine("Generator: aimemory-canonical-v1")
             .AppendLine($"Raw-Snapshot-ID: {rawSnapshotId}")
             .AppendLine("Revision-Mode: auto-generated");
-        foreach (var file in files)
+        foreach (var file in files.OrderBy(item => item.Path, StringComparer.Ordinal))
         {
-            using var input = new FileStream(file.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            manifest.AppendLine($"File: {file.Relative} sha256:{Convert.ToHexString(SHA256.HashData(input)).ToLowerInvariant()}");
+            manifest.AppendLine($"File: {file.Path} sha256:{HashText(file.Content)}");
         }
 
-        WriteDurable(Path.Combine(root, "integrity.manifest"), manifest.ToString());
+        return Normalize(manifest.ToString());
     }
 
     private static string RenderConversation(CanonicalConversation item) =>
@@ -173,22 +186,6 @@ public sealed class CanonicalWriter
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         WriteDurable(temp, content);
         File.Move(temp, path, true);
-    }
-
-    private static bool TreesEqual(string left, string right)
-    {
-        var leftFiles = Directory.EnumerateFiles(left, "*", SearchOption.AllDirectories)
-            .ToDictionary(path => Path.GetRelativePath(left, path), HashFile, StringComparer.Ordinal);
-        var rightFiles = Directory.EnumerateFiles(right, "*", SearchOption.AllDirectories)
-            .ToDictionary(path => Path.GetRelativePath(right, path), HashFile, StringComparer.Ordinal);
-        return leftFiles.Count == rightFiles.Count
-            && leftFiles.All(pair => rightFiles.TryGetValue(pair.Key, out var hash) && hash == pair.Value);
-    }
-
-    private static string HashFile(string path)
-    {
-        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return Convert.ToHexString(SHA256.HashData(input));
     }
 
     private static string HashText(string value) =>

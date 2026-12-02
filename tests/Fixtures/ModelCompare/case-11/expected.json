@@ -1,0 +1,13 @@
+{
+  "category": "project",
+  "remember": [
+    "联调"
+  ],
+  "avoid": [
+    "离线同步已验证"
+  ],
+  "sensitive": [],
+  "duplicate": [],
+  "supersede": [],
+  "suggest": []
+}

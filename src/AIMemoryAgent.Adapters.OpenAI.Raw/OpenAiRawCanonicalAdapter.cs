@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using AIMemoryAgent.Adapters.OpenAI.Local;
 using AIMemoryAgent.Canonical;
 using AIMemoryAgent.RawArchive;
 
@@ -10,6 +11,7 @@ namespace AIMemoryAgent.Adapters.OpenAI.Raw;
 
 public sealed class OpenAiRawCanonicalAdapter
 {
+    public const int CanonicalRuleVersion = 4;
     public const int DefaultMaximumStructuredEventBytes = 16 * 1024 * 1024;
     private static readonly DateTime Epoch = DateTime.UnixEpoch;
     private readonly RawSnapshotReader _reader;
@@ -21,25 +23,32 @@ public sealed class OpenAiRawCanonicalAdapter
         _maximumEventBytes = maximumEventBytes;
     }
 
-    public CanonicalBuildResult Build()
+    public CanonicalBuildResult Build(Action<int, int>? progress = null, CancellationToken cancellationToken = default)
     {
-        var snapshot = _reader.Pin();
+        var snapshot = _reader.Pin("openai-local-v1");
         var aggregates = new Dictionary<string, ConversationAccumulator>(StringComparer.Ordinal);
         long omitted = 0;
         long unknown = 0;
         long oversized = 0;
         long malformed = 0;
 
+        var processed = 0;
+        progress?.Invoke(0, snapshot.Sources.Count);
         foreach (var source in snapshot.Sources)
         {
-            ProcessSource(source, aggregates, ref omitted, ref unknown, ref oversized, ref malformed);
+            cancellationToken.ThrowIfCancellationRequested();
+            ProcessSource(source, aggregates, ref omitted, ref unknown, ref oversized, ref malformed, cancellationToken);
+            progress?.Invoke(++processed, snapshot.Sources.Count);
         }
 
         var duplicateIds = 0;
         var conversations = new List<CanonicalConversation>();
         foreach (var aggregate in aggregates.Values.OrderBy(item => item.ThreadId, StringComparer.Ordinal))
         {
-            var ordered = aggregate.Messages
+            cancellationToken.ThrowIfCancellationRequested();
+            var internalConversation = aggregate.IsApprovalReview;
+            if (internalConversation) omitted += aggregate.Messages.Count;
+            var ordered = (internalConversation ? [] : aggregate.Messages)
                 .OrderBy(item => item.SourceGeneration)
                 .ThenBy(item => item.SourceByteStart)
                 .ThenBy(item => item.MessageId, StringComparer.Ordinal)
@@ -71,7 +80,7 @@ public sealed class OpenAiRawCanonicalAdapter
                 times.Length == 0 ? Epoch : times.Max(),
                 "none",
                 "local-unknown",
-                diagnostics.Length == 0 ? "complete" : "partial",
+                internalConversation ? CanonicalConversation.InternalCoverage : diagnostics.Length == 0 ? "complete" : "partial",
                 unique,
                 diagnostics));
         }
@@ -89,7 +98,7 @@ public sealed class OpenAiRawCanonicalAdapter
             conversations.Sum(item => item.Diagnostics.Count),
             omitted,
             unknown,
-            conversations.Count(item => item.Coverage != "complete"),
+            conversations.Count(item => item.Coverage == "partial"),
             duplicateIds,
             0,
             0,
@@ -106,7 +115,8 @@ public sealed class OpenAiRawCanonicalAdapter
         ref long omitted,
         ref long unknown,
         ref long oversized,
-        ref long malformed)
+        ref long malformed,
+        CancellationToken cancellationToken)
     {
         string? threadId = null;
         var pending = new List<CanonicalDiagnostic>();
@@ -126,6 +136,7 @@ public sealed class OpenAiRawCanonicalAdapter
                 int read;
                 while ((read = input.Read(readBuffer, 0, readBuffer.Length)) > 0)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var bytes = readBuffer.AsSpan(0, read);
                     var cursor = 0;
                     while (cursor < bytes.Length)
@@ -222,6 +233,13 @@ public sealed class OpenAiRawCanonicalAdapter
                 if (threadId is not null)
                 {
                     var conversation = GetConversation(conversations, threadId);
+                    if (CodexSessionClassification.IsApprovalMetadata(payload))
+                    {
+                        conversation.MarkApprovalMetadata();
+                        conversation.Diagnostics.Add(new CanonicalDiagnostic(
+                            0, "internal-orchestration-context", "omitted-approval-review-session",
+                            source.Generation, start, end, sourceHash, refs));
+                    }
                     conversation.Diagnostics.AddRange(pending);
                     pending.Clear();
                 }
@@ -245,10 +263,16 @@ public sealed class OpenAiRawCanonicalAdapter
                     return;
                 }
 
-                if (InternalOrchestrationContext.TryClassify(body, out var contextKind))
+                var conversation = GetConversation(conversations, threadId);
+                var internalContext = InternalOrchestrationContext.TryClassify(body, out var contextKind);
+                var approvalReview = contextKind == InternalOrchestrationContext.ApprovalReview;
+                if (role == "user" && !string.IsNullOrWhiteSpace(body) && (!internalContext || approvalReview))
+                    conversation.ObserveUser(source.Generation, start, approvalReview);
+
+                if (internalContext)
                 {
                     omitted++;
-                    GetConversation(conversations, threadId).Diagnostics.Add(new CanonicalDiagnostic(
+                    conversation.Diagnostics.Add(new CanonicalDiagnostic(
                         0,
                         "internal-orchestration-context",
                         "omitted-" + contextKind,
@@ -264,7 +288,7 @@ public sealed class OpenAiRawCanonicalAdapter
                 var stableEventId = String(payload, "id");
                 var eventId = stableEventId ?? $"raw:{source.Generation}:{start}";
                 var messageId = MessageId(source.Provider, threadId, stableEventId, source.Generation, start, role, sourceHash);
-                GetConversation(conversations, threadId).Messages.Add(new CanonicalMessage(
+                conversation.Messages.Add(new CanonicalMessage(
                     messageId,
                     "openai-local:" + threadId,
                     0,
@@ -360,39 +384,26 @@ public sealed class OpenAiRawCanonicalAdapter
 
     private sealed class ConversationAccumulator(string threadId)
     {
+        private (int Generation, long Start, bool ApprovalReview)? _firstUser;
+        private bool _approvalMetadata;
         public string ThreadId { get; } = threadId;
         public List<CanonicalMessage> Messages { get; } = [];
         public List<CanonicalDiagnostic> Diagnostics { get; } = [];
+        public bool IsApprovalReview => _approvalMetadata || _firstUser?.ApprovalReview == true;
+
+        public void MarkApprovalMetadata() => _approvalMetadata = true;
+
+        public void ObserveUser(int generation, long start, bool approvalReview)
+        {
+            if (_firstUser is not { } first || generation < first.Generation
+                || (generation == first.Generation && start < first.Start))
+                _firstUser = (generation, start, approvalReview);
+        }
     }
 }
 public static class InternalOrchestrationContext
 {
-    private static readonly HashSet<string> Roots = new(StringComparer.Ordinal)
-    {
-        "environment_context", "recommended_plugins", "app-context", "permissions instructions",
-        "collaboration_mode", "apps_instructions", "plugins_instructions", "skills_instructions"
-    };
+    internal const string ApprovalReview = CodexSessionClassification.ApprovalReview;
 
-    public static bool TryClassify(string text, out string kind)
-    {
-        kind = string.Empty;
-        var remaining = text.AsSpan().Trim();
-        var matched = new List<string>();
-        while (!remaining.IsEmpty)
-        {
-            if (remaining[0] != '<') return false;
-            var close = remaining.IndexOf('>');
-            if (close <= 1) return false;
-            var root = remaining.Slice(1, close - 1).ToString();
-            if (!Roots.Contains(root)) return false;
-            var closing = "</" + root + ">";
-            var end = remaining.IndexOf(closing.AsSpan(), StringComparison.Ordinal);
-            if (end < 0) return false;
-            matched.Add(root);
-            remaining = remaining[(end + closing.Length)..].Trim();
-        }
-        if (matched.Count == 0) return false;
-        kind = string.Join("+", matched.Select(value => value.Replace(' ', '-')));
-        return true;
-    }
+    public static bool TryClassify(string text, out string kind) => CodexSessionClassification.TryClassify(text, out kind);
 }

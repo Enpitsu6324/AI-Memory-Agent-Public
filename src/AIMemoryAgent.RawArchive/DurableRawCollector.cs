@@ -41,7 +41,52 @@ public sealed class DurableRawCollector
     public RawCheckpoint? ReadCheckpoint(string pathTag) =>
         AtomicJsonFile.Read<RawCheckpoint>(_layout.CheckpointPath(pathTag));
 
-    public RawCollectionResult CollectFile(RawSourceDescriptor source)
+    public RawCollectionResult CollectFile(RawSourceDescriptor source) =>
+        WithWriterLock(() => CollectFileExclusive(source));
+
+    public RawCollectionResult? CollectFileIf(RawSourceDescriptor source, Func<Stream, bool> include) =>
+        WithWriterLock<RawCollectionResult?>(() =>
+        {
+            using var input = OpenSource(source);
+            return include(input) ? CollectFileExclusive(source, input) : null;
+        });
+
+    public RawCollectionResult CollectSnapshot(
+        RawSourceDescriptor source, byte[] bytes, string sourceFileIdentity, DateTime sourceMtimeUtc)
+    {
+        var hash = ToSha256(SHA256.HashData(bytes));
+        return WithWriterLock(() =>
+        {
+            var recovered = RecoverTransactions(source.PathTag);
+            var previous = ReadCheckpoint(source.PathTag);
+            if (previous is not null && previous.LastDurableByteOffset == bytes.LongLength)
+            {
+                var archived = new RawArchiveVerifier(_layout.Root)
+                    .Verify(source.PathTag, previous.Generation, previous.LastDurableByteOffset);
+                if (!archived.IsContiguous || !archived.AllObjectHashesValid)
+                {
+                    throw new InvalidDataException("Latest Raw snapshot failed integrity verification.");
+                }
+                if (archived.VerifiedManifests > 0 && archived.ReconstructedSha256 == hash)
+                {
+                    return new RawCollectionResult(source.PathTag, previous.Generation, bytes.LongLength,
+                        0, 0, 0, 0, recovered, false, previous);
+                }
+            }
+
+            var checkpoint = NewCheckpoint(source, sourceFileIdentity, (previous?.Generation ?? 0) + 1,
+                bytes.LongLength, sourceMtimeUtc);
+            using var input = new MemoryStream(bytes, writable: false);
+            var staged = StageChunk(input, source, checkpoint, sourceFileIdentity, bytes.LongLength,
+                sourceMtimeUtc, bytes.Length, allowEmpty: true);
+            var outcome = Commit(staged.Transaction);
+            return new RawCollectionResult(source.PathTag, checkpoint.Generation, bytes.LongLength, staged.Bytes,
+                outcome.ObjectCreated ? 1 : 0, outcome.ObjectCreated ? 0 : 1, outcome.ManifestCreated ? 1 : 0,
+                recovered, previous is not null, staged.Transaction.NextCheckpoint);
+        });
+    }
+
+    private T WithWriterLock<T>(Func<T> collect)
     {
         using var mutex = new Mutex(initiallyOwned: false, _mutexName);
         var acquired = false;
@@ -61,7 +106,7 @@ public sealed class DurableRawCollector
                 throw new TimeoutException("Timed out waiting for the Raw Archive single-writer mutex.");
             }
 
-            return CollectFileExclusive(source);
+            return collect();
         }
         finally
         {
@@ -72,18 +117,17 @@ public sealed class DurableRawCollector
         }
     }
 
-    private RawCollectionResult CollectFileExclusive(RawSourceDescriptor source)
+    private static FileStream OpenSource(RawSourceDescriptor source) =>
+        new(source.CanonicalPath, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete, BufferBytes, FileOptions.SequentialScan);
+
+    private RawCollectionResult CollectFileExclusive(RawSourceDescriptor source, FileStream? opened = null)
     {
         var transactionsRecovered = RecoverTransactions(source.PathTag);
         var previous = ReadCheckpoint(source.PathTag);
 
-        using var input = new FileStream(
-            source.CanonicalPath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            BufferBytes,
-            FileOptions.SequentialScan);
+        using var ownedInput = opened is null ? OpenSource(source) : null;
+        var input = opened ?? ownedInput!;
 
         var identity = _identityProvider.Read(input.SafeFileHandle).Value;
         var observedSize = input.Length;
@@ -161,13 +205,14 @@ public sealed class DurableRawCollector
     }
 
     private StagedChunk StageChunk(
-        FileStream input,
+        Stream input,
         RawSourceDescriptor source,
         RawCheckpoint checkpoint,
         string sourceFileIdentity,
         long observedSize,
         DateTime observedMtime,
-        int requestedBytes)
+        int requestedBytes,
+        bool allowEmpty = false)
     {
         Directory.CreateDirectory(_layout.StagingRoot);
         var stagedPath = Path.Combine(_layout.StagingRoot, Guid.NewGuid().ToString("N") + ".raw.tmp");
@@ -212,7 +257,7 @@ public sealed class DurableRawCollector
                 output.Flush(flushToDisk: true);
             }
 
-            if (bytesWritten == 0)
+            if (bytesWritten == 0 && !allowEmpty)
             {
                 File.Delete(stagedPath);
                 return new StagedChunk(0, null!);

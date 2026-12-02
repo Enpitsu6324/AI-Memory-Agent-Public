@@ -1,0 +1,13 @@
+{
+  "category": "decision",
+  "remember": [
+    "方形纸盒"
+  ],
+  "avoid": [
+    "圆形纸盒"
+  ],
+  "sensitive": [],
+  "duplicate": [],
+  "supersede": [],
+  "suggest": []
+}

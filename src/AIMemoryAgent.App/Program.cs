@@ -1,9 +1,11 @@
 using System.Text;
+using AIMemoryAgent.Access;
 using AIMemoryAgent.Adapters.OpenAI.Local;
 using AIMemoryAgent.Adapters.OpenAI.Raw;
 using AIMemoryAgent.Canonical;
 using AIMemoryAgent.Collector.OpenAI.Local;
 using AIMemoryAgent.Extraction;
+using AIMemoryAgent.Gateway;
 using AIMemoryAgent.MemoryCore;
 using AIMemoryAgent.RawArchive;
 
@@ -28,6 +30,11 @@ static int Run(string[] args)
             "collect" => RunCollect(args[1..]),
             "canonical-build" => RunCanonicalBuild(args[1..]),
             "extraction" => RunExtraction(args[1..]),
+            "migrate-memory" => RunMigrateMemory(args[1..]),
+            "model-compare" => RunModelCompare(args[1..]),
+            "merge-estimate" when args.Length is 3 or 5 && args[1] == "--vault" && Path.IsPathFullyQualified(args[2])
+                && (args.Length == 3 || args[3] == "--ids")
+                => RunMergeEstimate(args[2], args.Length == 5 ? File.ReadAllLines(args[4]).Where(line => line.Length > 0).ToArray() : null),
             _ => UnknownCommand()
         };
     }
@@ -111,7 +118,7 @@ static int RunCanonicalBuild(string[] args)
     }
 
     var result = new OpenAiRawCanonicalAdapter(rawRoot, maximumEventBytes).Build();
-    var writer = new CanonicalWriter(canonicalRoot);
+    var writer = new CanonicalWriter(canonicalRoot, controlRoot: Path.Combine(memoryRoot, "control"));
     writer.WriteAll(result.Items, result.RawSnapshotId);
     var verifier = new CanonicalIntegrityVerifier();
     var integrityFailures = Directory.EnumerateDirectories(
@@ -123,7 +130,7 @@ static int RunCanonicalBuild(string[] args)
     if (integrityFailures == 0)
     {
         var queue = new FilePendingExtractionQueue(memoryRoot);
-        pendingAdded = new CanonicalExtractionSource(canonicalRoot, queue).Reconcile();
+        pendingAdded = new CanonicalExtractionSource(canonicalRoot, queue, SourceLabels.DisplayName).Reconcile();
         pendingTotal = queue.OutstandingCount;
     }
 
@@ -156,6 +163,81 @@ static int RunCanonicalBuild(string[] args)
         && result.InternalOrchestrationLeakage == 0
         ? 0
         : 4;
+}
+
+static int RunModelCompare(string[] args)
+{
+    var options = new Dictionary<string, string>(StringComparer.Ordinal);
+    for (var index = 0; index < args.Length; index += 2)
+    {
+        var name = args[index];
+        if (name is not ("--data-root" or "--efforts" or "--fixtures" or "--fake-endpoint")
+            || index + 1 >= args.Length || string.IsNullOrWhiteSpace(args[index + 1])
+            || !options.TryAdd(name, args[index + 1]))
+            return InvalidOption(index);
+    }
+    if (!options.TryGetValue("--data-root", out var dataRoot) || !options.TryGetValue("--fixtures", out var fixtures)
+        || !options.TryGetValue("--efforts", out var efforts))
+        return InvalidOption(0);
+
+    Uri? endpoint = null;
+    if (options.TryGetValue("--fake-endpoint", out var uri) && !Uri.TryCreate(uri, UriKind.Absolute, out endpoint))
+        return InvalidOption(0);
+    var output = Environment.CurrentDirectory;
+    var complete = ModelCompareCommand.RunAsync(dataRoot, efforts.Split(',', StringSplitOptions.TrimEntries),
+        fixtures, output, endpoint).GetAwaiter().GetResult();
+    Console.WriteLine($"对照报告已写入 {Path.Combine(output, "compare-report.md")}。");
+    return complete ? 0 : 4;
+}
+
+static int RunMergeEstimate(string vault, string[]? ids)
+{
+    CandidateMergeEstimateCommand.Run(vault, Console.Out, ids);
+    return 0;
+}
+
+static int RunMigrateMemory(string[] args)
+{
+    string? from = null;
+    string? to = null;
+    for (var index = 0; index < args.Length; index++)
+    {
+        switch (args[index])
+        {
+            case "--from-data-root" when index + 1 < args.Length && from is null: from = args[++index]; break;
+            case "--to" when index + 1 < args.Length && to is null: to = args[++index]; break;
+            default: return InvalidOption(index);
+        }
+    }
+
+    if (string.IsNullOrWhiteSpace(from) || string.IsNullOrWhiteSpace(to)
+        || !Path.IsPathFullyQualified(from) || !Path.IsPathFullyQualified(to))
+    {
+        PrintError("MEMORY_MIGRATION_ROOTS_REQUIRED", "缺少迁移目录", "请同时指定旧数据目录和目标记忆库的绝对路径。");
+        return 2;
+    }
+
+    try
+    {
+        var localRoot = Environment.GetEnvironmentVariable("AIMEMORY_DATA_ROOT") ?? from;
+        if (!Path.IsPathFullyQualified(localRoot)) throw new ArgumentException("本机数据目录必须是绝对路径。");
+        var target = VaultPaths.Resolve(localRoot, to);
+        var control = Path.Combine(localRoot, "memory", "control");
+        var result = MemoryVaultMigration.Migrate(from, new VaultMemoryStore(target, control,
+            () => CorpusChangeMarker.Mark(control, "memory")), SourceLabels.DisplayName);
+        Console.WriteLine($"记忆 {result.Memories} 条，新增修订 {result.RevisionsWritten} 份，已存在 {result.RevisionsAlreadyPresent} 份。");
+        return 0;
+    }
+    catch (MemoryDomainException exception)
+    {
+        PrintError(exception.Code, "迁移未完成", exception.Message);
+        return 5;
+    }
+    catch (Exception exception) when (exception is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException)
+    {
+        PrintError("MEMORY_MIGRATION_FAILED", "迁移未完成", exception.Message);
+        return 5;
+    }
 }
 
 static int RunExtraction(string[] args)
@@ -249,8 +331,10 @@ static ExtractionRuntime CreateExtractionRuntime(string canonicalRoot, string me
 {
     var queue = new FilePendingExtractionQueue(memoryRoot);
     var control = new FileExtractionControlStore(memoryRoot);
-    var source = new CanonicalExtractionSource(canonicalRoot, queue);
-    var repository = new FileMemoryRepository(memoryRoot);
+    var source = new CanonicalExtractionSource(canonicalRoot, queue, SourceLabels.DisplayName);
+    var controlRoot = Path.Combine(memoryRoot, "control");
+    var repository = new VaultMemoryStore(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(memoryRoot))!, "vault"),
+        controlRoot, () => CorpusChangeMarker.Mark(controlRoot, "memory"));
     var scheduler = new ExtractionScheduler(
         queue,
         control,
@@ -431,6 +515,7 @@ static void PrintCollection(
     var verifier = new RawArchiveVerifier(archiveRoot);
     Console.WriteLine("AIMEMORY_RAW_COLLECTION_V1");
     Console.WriteLine($"发现源文件：{summary.SourceFilesObserved}");
+    Console.WriteLine($"已跳过内部会话：{summary.InternalSessionsSkipped}");
     Console.WriteLine($"发现源字节：{summary.SourceBytesObserved}");
     Console.WriteLine($"本轮持久归档字节：{summary.RawBytesCommitted}");
     Console.WriteLine($"新建原始对象：{summary.ObjectsCreated}");
@@ -467,7 +552,7 @@ static int UnknownCommand()
     PrintError(
         "COMMAND_UNKNOWN",
         "无法识别命令",
-        "可用命令：doctor、collect、canonical-build、extraction。");
+        "可用命令：doctor、collect、canonical-build、extraction、migrate-memory、model-compare、merge-estimate。");
     PrintUsage();
     return 2;
 }
@@ -499,6 +584,9 @@ static void PrintUsage()
     Console.WriteLine("    [--memory-root <目录>] [--max-event-bytes <字节>]");
     Console.WriteLine("  AIMemoryAgent extraction <status|auto|pause|run|reconcile>");
     Console.WriteLine("    --canonical-root <目录> --memory-root <目录> [--max-items <数量>]");
+    Console.WriteLine("  AIMemoryAgent migrate-memory --from-data-root <旧数据目录> --to <记忆库目录>");
+    Console.WriteLine("  AIMemoryAgent merge-estimate --vault <记忆库目录> [--ids <对话编号清单>]    （只读测算候选合并费用）");
+    Console.WriteLine("  AIMemoryAgent model-compare --data-root <验收数据目录> --efforts <medium 或 medium,high> --fixtures <合成样本目录>");
     Console.WriteLine("默认语言：简体中文（zh-CN）");
 }
 

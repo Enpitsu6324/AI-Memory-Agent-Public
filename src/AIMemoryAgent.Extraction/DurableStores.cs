@@ -5,23 +5,6 @@ using AIMemoryAgent.MemoryCore;
 
 namespace AIMemoryAgent.Extraction;
 
-public enum MemoryCommitBoundary
-{
-    AfterOldStoreMoved,
-    AfterNewStoreCommitted
-}
-
-public interface IMemoryCommitObserver
-{
-    void OnBoundary(MemoryCommitBoundary boundary);
-}
-
-internal sealed class NoOpMemoryCommitObserver : IMemoryCommitObserver
-{
-    public static NoOpMemoryCommitObserver Instance { get; } = new();
-    public void OnBoundary(MemoryCommitBoundary boundary) { }
-}
-
 public sealed class FilePendingExtractionQueue : IPendingExtractionQueue
 {
     private readonly object _gate = new();
@@ -303,263 +286,7 @@ public sealed class FileExtractionControlStore : IExtractionControlStore
     private sealed record ControlEnvelope(int SchemaVersion, ExtractionControlState State, string ContentHash);
 }
 
-public sealed class FileMemoryRepository : IMemoryRepository
-{
-    private static readonly UTF8Encoding Utf8 = new(false);
-    private readonly object _gate = new();
-    private readonly string _root;
-    private readonly string _documents;
-    private readonly string _transaction;
-    private readonly IMemoryCommitObserver _observer;
-
-    public FileMemoryRepository(string memoryRoot, IMemoryCommitObserver? observer = null)
-    {
-        _root = Path.GetFullPath(memoryRoot);
-        _documents = Path.Combine(_root, "documents");
-        _transaction = Path.Combine(_root, "control", "memory-swap-v1.json");
-        _observer = observer ?? NoOpMemoryCommitObserver.Instance;
-    }
-
-    public IReadOnlyList<MemoryDocument> LoadAll()
-    {
-        lock (_gate)
-        {
-            Recover();
-            if (!Directory.Exists(_documents)) return [];
-            VerifyTree(_documents);
-            var envelope = DurableJson.Read<MemoryCatalog>(Path.Combine(_documents, "catalog-v1.json"));
-            if (envelope.SchemaVersion != 1 || envelope.ContentHash != DurableJson.Hash(envelope.Documents))
-            {
-                throw new InvalidDataException("Memory catalog integrity check failed.");
-            }
-
-            return envelope.Documents;
-        }
-    }
-
-    public void SaveAll(IReadOnlyList<MemoryDocument> documents)
-    {
-        lock (_gate)
-        {
-            Recover();
-            if (Directory.Exists(_documents)) VerifyTree(_documents);
-
-            var stage = Path.Combine(_root, ".memory-staging", Guid.NewGuid().ToString("N"));
-            var backup = Path.Combine(_root, ".memory-recovery", Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(stage);
-            WriteTree(stage, documents);
-
-            if (Directory.Exists(_documents) && TreesEqual(stage, _documents))
-            {
-                DeleteDirectory(stage);
-                return;
-            }
-
-            DurableJson.WriteAtomic(_transaction, new MemorySwap(_documents, stage, backup));
-            if (Directory.Exists(_documents))
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
-                Directory.Move(_documents, backup);
-                _observer.OnBoundary(MemoryCommitBoundary.AfterOldStoreMoved);
-            }
-
-            Directory.CreateDirectory(Path.GetDirectoryName(_documents)!);
-            Directory.Move(stage, _documents);
-            _observer.OnBoundary(MemoryCommitBoundary.AfterNewStoreCommitted);
-            DeleteDirectory(backup);
-            File.Delete(_transaction);
-        }
-    }
-
-    public void Recover()
-    {
-        if (!File.Exists(_transaction)) return;
-        var swap = DurableJson.Read<MemorySwap>(_transaction);
-        ValidateSwap(swap);
-        if (Directory.Exists(swap.Target))
-        {
-            DeleteDirectory(swap.Stage);
-            DeleteDirectory(swap.Backup);
-        }
-        else if (Directory.Exists(swap.Stage))
-        {
-            Directory.Move(swap.Stage, swap.Target);
-            DeleteDirectory(swap.Backup);
-        }
-        else if (Directory.Exists(swap.Backup))
-        {
-            Directory.Move(swap.Backup, swap.Target);
-        }
-        else
-        {
-            throw new InvalidDataException("Memory swap transaction has no recoverable tree.");
-        }
-
-        File.Delete(_transaction);
-    }
-
-    private static void WriteTree(string root, IReadOnlyList<MemoryDocument> documents)
-    {
-        var ordered = documents.OrderBy(item => item.MemoryId, StringComparer.Ordinal).ToArray();
-        DurableJson.WriteNew(
-            Path.Combine(root, "catalog-v1.json"),
-            new MemoryCatalog(1, ordered, DurableJson.Hash(ordered)));
-
-        foreach (var document in ordered)
-        {
-            var folder = Path.Combine(root, "memories", SafeName(document.MemoryId));
-            Directory.CreateDirectory(folder);
-            WriteText(Path.Combine(folder, "memory.md"), RenderMemory(document));
-            var revisions = Path.Combine(folder, "revisions");
-            Directory.CreateDirectory(revisions);
-            foreach (var revision in document.Revisions.OrderBy(item => item.RevisionNumber))
-            {
-                WriteText(Path.Combine(revisions, $"{revision.RevisionNumber:D6}.md"), RenderRevision(document, revision));
-            }
-        }
-
-        var files = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
-            .Select(path => (Path: path, Relative: Path.GetRelativePath(root, path).Replace('\\', '/')))
-            .OrderBy(item => item.Relative, StringComparer.Ordinal)
-            .ToArray();
-        var manifest = new StringBuilder()
-            .AppendLine("AIMEM-MEMORY-INTEGRITY v1")
-            .AppendLine("Schema-Version: 1")
-            .AppendLine("Revision-Mode: generated-and-manual");
-        foreach (var file in files)
-        {
-            manifest.AppendLine($"File: {file.Relative} {HashFile(file.Path)}");
-        }
-
-        WriteText(Path.Combine(root, "integrity.manifest"), manifest.ToString());
-    }
-
-    private static string RenderMemory(MemoryDocument document)
-    {
-        var current = document.Current;
-        return Normalize($"<!-- AIMEM-MEMORY v1 -->\nMemory-ID: {document.MemoryId}\nType: {Token(document.Kind)}\nStatus: {Token(current.Status)}\nProject-Key: {document.ProjectKey}\nRevision: {current.RevisionNumber}\nOrigin: {Token(current.Origin)}\nManual-Revision: {document.HasManualRevision.ToString().ToLowerInvariant()}\nContent-Hash: {current.ContentHash}\nSchema-Version: 1\n\n{current.Statement}");
-    }
-
-    private static string RenderRevision(MemoryDocument document, MemoryRevision revision)
-    {
-        var refs = string.Join(";", revision.Evidence.SelectMany(item =>
-            item.RawRefs.Select(raw => $"{item.ConversationId}|{item.MessageId}|{item.SourceHash}|{raw}")));
-        return Normalize($"<!-- AIMEM-MEMORY-REVISION v1 -->\nMemory-ID: {document.MemoryId}\nRevision-ID: {revision.RevisionId}\nRevision: {revision.RevisionNumber}\nStatus: {Token(revision.Status)}\nOrigin: {Token(revision.Origin)}\nCreated-UTC: {revision.CreatedUtc.ToUniversalTime():yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'}\nContent-Hash: {revision.ContentHash}\nReplaced-By: {revision.ReplacedByMemoryId ?? "none"}\nSource-Refs: {refs}\nSchema-Version: 1\n\n{revision.Statement}");
-    }
-
-    private static void VerifyTree(string root)
-    {
-        var manifest = Path.Combine(root, "integrity.manifest");
-        if (!File.Exists(manifest)) throw new InvalidDataException("Memory integrity manifest is missing.");
-        var listed = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var line in File.ReadLines(manifest))
-        {
-            if (!line.StartsWith("File: ", StringComparison.Ordinal)) continue;
-            var parts = line[6..].Split(" sha256:", 2, StringSplitOptions.None);
-            if (parts.Length != 2 || !listed.Add(parts[0]))
-            {
-                throw new InvalidDataException("Memory integrity entry is invalid or duplicated.");
-            }
-
-            var path = Path.GetFullPath(Path.Combine(root, parts[0].Replace('/', Path.DirectorySeparatorChar)));
-            var prefix = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                || !File.Exists(path)
-                || HashFile(path) != "sha256:" + parts[1])
-            {
-                throw new InvalidDataException("Memory content integrity check failed.");
-            }
-        }
-
-        var actual = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
-            .Where(path => !string.Equals(path, manifest, StringComparison.OrdinalIgnoreCase))
-            .Select(path => Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/'))
-            .ToHashSet(StringComparer.Ordinal);
-        if (listed.Count == 0 || !listed.SetEquals(actual))
-        {
-            throw new InvalidDataException("Memory integrity manifest does not cover the exact file set.");
-        }
-    }
-    private static bool TreesEqual(string left, string right)
-    {
-        var a = Directory.EnumerateFiles(left, "*", SearchOption.AllDirectories)
-            .ToDictionary(path => Path.GetRelativePath(left, path), HashFile, StringComparer.Ordinal);
-        var b = Directory.EnumerateFiles(right, "*", SearchOption.AllDirectories)
-            .ToDictionary(path => Path.GetRelativePath(right, path), HashFile, StringComparer.Ordinal);
-        return a.Count == b.Count && a.All(pair => b.TryGetValue(pair.Key, out var hash) && hash == pair.Value);
-    }
-
-    private static void WriteText(string path, string content)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.WriteThrough);
-        var bytes = Utf8.GetBytes(Normalize(content));
-        output.Write(bytes);
-        output.Flush(true);
-    }
-
-    private static string SafeName(string value) =>
-        "memory_" + Convert.ToHexString(SHA256.HashData(Utf8.GetBytes(value))).ToLowerInvariant()[..24];
-
-    private static string HashFile(string path)
-    {
-        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return "sha256:" + Convert.ToHexString(SHA256.HashData(input)).ToLowerInvariant();
-    }
-
-    private static string Token<T>(T value) where T : struct, Enum =>
-        value.ToString().Replace("ProjectState", "project_state").Replace("RuleBased", "rule_based").ToLowerInvariant();
-
-    private void ValidateSwap(MemorySwap swap)
-    {
-        var stagingRoot = Path.Combine(_root, ".memory-staging");
-        var recoveryRoot = Path.Combine(_root, ".memory-recovery");
-        if (!PathEquals(swap.Target, _documents)
-            || !IsGuidChild(swap.Stage, stagingRoot)
-            || !IsGuidChild(swap.Backup, recoveryRoot)
-            || IsReparsePoint(stagingRoot)
-            || IsReparsePoint(recoveryRoot)
-            || IsReparsePoint(swap.Stage)
-            || IsReparsePoint(swap.Backup))
-        {
-            throw new InvalidDataException("Memory swap transaction paths are unsafe.");
-        }
-    }
-
-    private static bool IsGuidChild(string candidate, string expectedParent)
-    {
-        var full = Path.GetFullPath(candidate);
-        var parent = Path.GetDirectoryName(full);
-        return parent is not null
-            && PathEquals(parent, Path.GetFullPath(expectedParent))
-            && Guid.TryParseExact(Path.GetFileName(full), "N", out _);
-    }
-
-    private static bool PathEquals(string left, string right) =>
-        string.Equals(
-            Path.GetFullPath(left).TrimEnd(Path.DirectorySeparatorChar),
-            Path.GetFullPath(right).TrimEnd(Path.DirectorySeparatorChar),
-            StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsReparsePoint(string path) =>
-        Directory.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-    private static string Normalize(string value) => value.Replace("\r\n", "\n").Replace('\r', '\n');
-
-    private static void DeleteDirectory(string path)
-    {
-        if (!Directory.Exists(path)) return;
-        foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
-        {
-            File.SetAttributes(file, FileAttributes.Normal);
-        }
-        Directory.Delete(path, true);
-    }
-
-    private sealed record MemoryCatalog(int SchemaVersion, MemoryDocument[] Documents, string ContentHash);
-    private sealed record MemorySwap(string Target, string Stage, string Backup);
-}
-
-internal static class DurableJson
+public static class DurableJson
 {
     private static readonly JsonSerializerOptions Options = new()
     {
@@ -567,9 +294,9 @@ internal static class DurableJson
         WriteIndented = false
     };
 
-    public static T Read<T>(string path)
+    public static T Read<T>(string path, FileShare share = FileShare.Read)
     {
-        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, share);
         return JsonSerializer.Deserialize<T>(input, Options)
             ?? throw new InvalidDataException("Durable JSON state is unreadable.");
     }
@@ -585,7 +312,20 @@ internal static class DurableJson
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         WriteNew(temp, value);
-        File.Move(temp, path, true);
+        try
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                try { File.Move(temp, path, true); break; }
+                catch (Exception exception) when (attempt < 3
+                    && exception is IOException or UnauthorizedAccessException
+                    && (exception.HResult & 0xffff) is 5 or 32 or 33)
+                {
+                    Thread.Sleep(20 * (attempt + 1));
+                }
+            }
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
     }
 
     public static void WriteNew<T>(string path, T value)

@@ -354,7 +354,7 @@ public sealed class MainWindow : Window
         _content.Tag = _content.Tag; _content.Children.Clear();
         var panel = new StackPanel { Margin = new Thickness(28) };
         panel.Children.Add(LibraryTheme.Heading("AI 记忆 · 状态"));
-        panel.Children.Add(new TextBlock { Text = "检查本地来源、归档、标准对话、索引、整理队列与后台 Agent。", Foreground = Brushes.DimGray, Margin = new Thickness(0, 0, 0, 15) });
+        panel.Children.Add(new TextBlock { Text = "检查本地来源、归档、标准对话、索引、整理队列与后台维护。", Foreground = Brushes.DimGray, Margin = new Thickness(0, 0, 0, 15) });
         var buttons = new StackPanel { Orientation = Orientation.Horizontal };
         var refresh = LibraryTheme.Button("刷新状态", true); refresh.Click += async (_, _) => await ShowHealthAsync(false);
         var diagnose = LibraryTheme.Button("运行诊断"); diagnose.Click += async (_, _) => await ShowHealthAsync(true);
@@ -376,7 +376,7 @@ public sealed class MainWindow : Window
                 return;
             }
             run.IsEnabled = false;
-            SetStatus("已请求后台 Agent 开始手动整理；进度将自动刷新…");
+            SetStatus("已请求手动整理；进度将自动刷新…");
             var progress = new Progress<ExtractionBatchView>(batch =>
                 SetStatus($"手动整理：已检查 {batch.Scanned:N0}，耐久完成 {batch.DurableCompleted:N0}，剩余 {batch.PendingAfter:N0}"));
             UserOperationResult result;
@@ -459,17 +459,6 @@ public sealed class MainWindow : Window
     private void RenderExtractionConditions(StackPanel panel, ExtractionControlView control)
     {
         panel.Children.Clear();
-        var ipc = control.AgentIpc;
-        if (ipc is not null)
-        {
-            panel.Children.Add(new TextBlock
-            {
-                Text = $"后台 Agent：{ipc.StateZhCn}\n进程：{Mark(ipc.AgentProcessAlive)}    IPC：{Mark(ipc.AgentIpcReady)}    协议：{Mark(ipc.AgentProtocolCompatible)}    心跳：{Mark(ipc.AgentHeartbeatFresh)}",
-                Foreground = ipc.AgentIpcReady ? new SolidColorBrush(Color.FromRgb(37, 126, 75)) : Brushes.DarkGoldenrod,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 10)
-            });
-        }
         var manual = control.ManualRun;
         var manualState = manual?.StateZhCn ?? "未运行";
         panel.Children.Add(new TextBlock { Text = "手动整理：" + manualState, FontSize = 17, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) });
@@ -491,15 +480,13 @@ public sealed class MainWindow : Window
             panel.Children.Add(new TextBlock { Text = $"{completed:N0} / {target:N0}  ({percent:N1}%)", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 7) });
             panel.Children.Add(new TextBlock
             {
-                Text = $"Run-ID：{manual.RunId}    执行者：{manual.ExecutionOwnerZhCn}    执行权：{manual.LeaseStateZhCn}\n" +
+                Text = $"Run-ID：{manual.RunId}\n" +
                        $"已检查：{manual.Scanned:N0}    新增候选：{manual.CandidateCreated:N0}    更新记忆：{manual.MemoryUpdated:N0}    无需记录：{manual.Omitted:N0}    失败：{manual.Failed:N0}\n" +
                        $"当前 batch：{manual.CurrentBatch:N0}（每批 {manual.BatchSize:N0}）    期间新增待整理：{manual.DuringRunAdded:N0}    当前剩余：{manual.PendingAfter:N0}    耗时：{manual.Elapsed:hh\\:mm\\:ss}\n" +
-                       $"IPC：{manual.IpcStateZhCn}    最后进度：{(manual.LastProgressAt is DateTime progressAt ? progressAt.ToLocalTime().ToString("HH:mm:ss") : "—")}",                Foreground = Brushes.DimGray,
+                       $"最后进度：{(manual.LastProgressAt is DateTime progressAt ? progressAt.ToLocalTime().ToString("HH:mm:ss") : "—")}",                Foreground = Brushes.DimGray,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 0, 0, 8)
             });
-            if (manual.IsStalled)
-                panel.Children.Add(new TextBlock { Text = "进度超过安全时限未变化，Agent 正在恢复同一 Run-ID。", Foreground = Brushes.DarkGoldenrod, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6) });
             if (!string.IsNullOrWhiteSpace(manual.BlockedReason))
             {
                 var error = manual.BlockedReason == "EXTRACTION_CANCELLED" ? null : manual.BlockedReason;

@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\AIMemoryAgent.App\AIMemoryAgent.App.csproj" ReferenceOutputAssembly="false" />
+    <Compile Include="..\..\src\AIMemoryAgent.WinUI\BackgroundMaintenance.cs" Link="BackgroundMaintenance.cs" />
     <ProjectReference Include="..\..\src\AIMemoryAgent.Access\AIMemoryAgent.Access.csproj" />
     <ProjectReference Include="..\..\src\AIMemoryAgent.Canonical\AIMemoryAgent.Canonical.csproj" />
     <ProjectReference Include="..\..\src\AIMemoryAgent.SearchIndex\AIMemoryAgent.SearchIndex.csproj" />

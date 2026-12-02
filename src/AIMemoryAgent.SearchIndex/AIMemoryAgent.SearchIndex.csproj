@@ -3,6 +3,7 @@
   <ItemGroup>
     <ProjectReference Include="..\AIMemoryAgent.Access\AIMemoryAgent.Access.csproj" />
     <ProjectReference Include="..\AIMemoryAgent.Canonical\AIMemoryAgent.Canonical.csproj" />
+    <ProjectReference Include="..\AIMemoryAgent.MemoryCore\AIMemoryAgent.MemoryCore.csproj" />
   </ItemGroup>
 
   <ItemGroup>

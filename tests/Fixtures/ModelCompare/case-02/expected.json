@@ -1,0 +1,13 @@
+{
+  "category": "preference",
+  "remember": [
+    "横排"
+  ],
+  "avoid": [
+    "所有项目"
+  ],
+  "sensitive": [],
+  "duplicate": [],
+  "supersede": [],
+  "suggest": []
+}

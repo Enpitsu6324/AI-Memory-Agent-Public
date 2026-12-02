@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><AssemblyName>AIMemoryAgent.Adapters.OpenAI.Raw</AssemblyName></PropertyGroup>
   <ItemGroup>
+    <Compile Include="../AIMemoryAgent.Adapters.OpenAI.Local/CodexSessionClassification.cs" Link="CodexSessionClassification.cs" />
     <ProjectReference Include="../AIMemoryAgent.Canonical/AIMemoryAgent.Canonical.csproj" />
     <ProjectReference Include="../AIMemoryAgent.RawArchive/AIMemoryAgent.RawArchive.csproj" />
   </ItemGroup>

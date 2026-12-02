@@ -11,11 +11,17 @@ public sealed record ProductPaths(
 {
     public static ProductPaths Resolve(string? explicitDataRoot = null, string? explicitSettingsPath = null)
     {
-        var dataRoot = explicitDataRoot ?? Environment.GetEnvironmentVariable("AIMEMORY_DATA_ROOT") ?? FindExistingDataRoot();
+        RejectBlank(explicitDataRoot, nameof(explicitDataRoot));
+        RejectBlank(explicitSettingsPath, nameof(explicitSettingsPath));
+        var environmentRoot = Environment.GetEnvironmentVariable("AIMEMORY_DATA_ROOT");
+        if (environmentRoot is not null && string.IsNullOrWhiteSpace(environmentRoot))
+            throw new InvalidOperationException("AIMEMORY_DATA_ROOT cannot be blank.");
+        var dataRoot = explicitDataRoot ?? environmentRoot ?? FindExistingDataRoot();
         dataRoot = Path.GetFullPath(dataRoot);
-        var settings = explicitSettingsPath ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AI Memory Agent", "settings-v1.json");
+        var settings = explicitSettingsPath ?? (explicitDataRoot is not null
+            ? Path.Combine(dataRoot, "settings-v1.json")
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "AI Memory Agent", "settings-v1.json"));
         return new ProductPaths(
             dataRoot,
             Path.Combine(dataRoot, "raw"),
@@ -24,6 +30,12 @@ public sealed record ProductPaths(
             Path.Combine(dataRoot, "index"),
             Path.Combine(dataRoot, "memory", "control"),
             Path.GetFullPath(settings));
+    }
+
+    private static void RejectBlank(string? value, string name)
+    {
+        if (value is not null && string.IsNullOrWhiteSpace(value))
+            throw new ArgumentException("Path cannot be blank.", name);
     }
 
     private static string FindExistingDataRoot()

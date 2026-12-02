@@ -38,26 +38,25 @@ var reuse = args.Any(item => item == "--reuse");
 var dataArgument = args.FirstOrDefault(item => !item.StartsWith("--", StringComparison.Ordinal));
 var dataRoot = dataArgument is not null ? Path.GetFullPath(dataArgument) : Path.GetFullPath(Path.Combine(Environment.CurrentDirectory, "AI-Memory"));
 var paths = ProductPaths.Resolve(dataRoot, Path.Combine(dataRoot, "control", "benchmark-settings-v1.json"));
+var sourceArgument = Array.IndexOf(args, "--codex-home");
+var codexHome = sourceArgument >= 0 && sourceArgument + 1 < args.Length ? args[sourceArgument + 1] : null;
 if (args.Any(item => item is "--health-audit" or "--health-now"))
 {
-    var agentPath = Path.Combine(Environment.CurrentDirectory, "src", "AIMemoryAgent.Agent", "bin", "Release", "net8.0-windows", "AIMemoryAgent.Agent.exe");
     if (args.Any(item => item == "--force-user-active"))
         new FileExtractionControlStore(paths.MemoryRoot).Save(new ExtractionControlState(1, ExtractionUserMode.Auto, ExtractionRuntimeState.BlockedByResource, null, "EXTRACTION_USER_ACTIVE"));
-    var gateway = new AIMemoryLibraryGateway(paths, agentPath);
+    var gateway = new AIMemoryLibraryGateway(paths, codexHome);
     var health = await gateway.GetHealthAsync(args.Any(item => item == "--health-audit"));
     var extraction = await gateway.GetExtractionControlAsync();
     Console.WriteLine(JsonSerializer.Serialize(new
     {
         health.Level,
         idle = new { extraction.UserIdleSourceAvailable, extraction.UserIdleSeconds, extraction.StateZhCn, extraction.EstimatedStartZhCn, conditions = extraction.Conditions?.Where(item => item.Key is "idle" or "start-duration") },
-        agentIpc = extraction.AgentIpc,
-        components = health.Components.Where(item => item.Key is "raw" or "canonical" or "extraction" or "agent" or "agent-process" or "agent-heartbeat" or "agent-protocol" or "agent-ipc").Select(item => new { item.Key, item.Level, item.StatusZhCn, item.ErrorCode, item.ExplanationZhCn })
+        components = health.Components.Where(item => item.Key is "raw" or "canonical" or "extraction").Select(item => new { item.Key, item.Level, item.StatusZhCn, item.ErrorCode, item.ExplanationZhCn })
     }, new JsonSerializerOptions { WriteIndented = true }));
     return;
 }if (args.Any(item => item == "--manual-run-once"))
 {
-    var agentPath = Path.Combine(Environment.CurrentDirectory, "src", "AIMemoryAgent.Agent", "bin", "Release", "net8.0-windows", "AIMemoryAgent.Agent.exe");
-    var gateway = new AIMemoryLibraryGateway(paths, agentPath);
+    var gateway = new AIMemoryLibraryGateway(paths, codexHome);
     if (args.Any(item => item == "--force-user-active"))
         new FileExtractionControlStore(paths.MemoryRoot).Save(new ExtractionControlState(1, ExtractionUserMode.Auto, ExtractionRuntimeState.BlockedByResource, null, "EXTRACTION_USER_ACTIVE"));
     var before = await gateway.GetExtractionControlAsync();
@@ -74,8 +73,7 @@ if (args.Any(item => item is "--health-audit" or "--health-now"))
     return;
 }if (args.Any(item => item == "--extraction-cycle"))
 {
-    var agentPath = Path.Combine(Environment.CurrentDirectory, "src", "AIMemoryAgent.Agent", "bin", "Release", "net8.0-windows", "AIMemoryAgent.Agent.exe");
-    var gateway = new AIMemoryLibraryGateway(paths, agentPath);
+    var gateway = new AIMemoryLibraryGateway(paths, codexHome);
     if (args.Any(item => item == "--force-user-active"))
         new FileExtractionControlStore(paths.MemoryRoot).Save(new ExtractionControlState(1, ExtractionUserMode.Auto, ExtractionRuntimeState.BlockedByResource, null, "EXTRACTION_USER_ACTIVE"));
     var before = await gateway.GetExtractionControlAsync();
@@ -105,8 +103,7 @@ if (args.Any(item => item is "--health-audit" or "--health-now"))
 }
 if (args.Any(item => item == "--startup-cycle"))
 {
-    var agentPath = Path.Combine(Environment.CurrentDirectory, "src", "AIMemoryAgent.Agent", "bin", "Release", "net8.0-windows", "AIMemoryAgent.Agent.exe");
-    var gateway = new AIMemoryLibraryGateway(paths, agentPath);
+    var gateway = new AIMemoryLibraryGateway(paths, codexHome);
     var before = await gateway.GetStartupRegistrationAsync();
     var enable = await gateway.SetStartupRegistrationAsync(true);
     var enabled = await gateway.GetStartupRegistrationAsync();
@@ -124,7 +121,7 @@ if (args.Any(item => item == "--startup-cycle"))
     }, new JsonSerializerOptions { WriteIndented = true }));
     return;
 }
-var service = new SqliteSearchIndexService(paths.IndexRoot, paths.CanonicalRoot, paths.MemoryRoot);
+var service = new SqliteSearchIndexService(paths.IndexRoot, paths.CanonicalRoot, Path.Combine(paths.DataRoot, "vault"));
 var process = Process.GetCurrentProcess();
 var workingBefore = process.WorkingSet64;
 var cpuBefore = process.TotalProcessorTime;
@@ -145,7 +142,7 @@ process.Refresh();
 var cpuAfterRebuild = process.TotalProcessorTime;
 var rebuildWorking = process.WorkingSet64;
 var coldWatch = Stopwatch.StartNew();
-var coldService = new SqliteSearchIndexService(paths.IndexRoot, paths.CanonicalRoot, paths.MemoryRoot);
+var coldService = new SqliteSearchIndexService(paths.IndexRoot, paths.CanonicalRoot, Path.Combine(paths.DataRoot, "vault"));
 var coldStatus = await coldService.GetIndexStatusAsync();
 coldWatch.Stop();
 

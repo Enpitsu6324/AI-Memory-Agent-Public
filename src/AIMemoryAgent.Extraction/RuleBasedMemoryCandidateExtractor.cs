@@ -41,7 +41,7 @@ public sealed class RuleBasedMemoryCandidateExtractor : IMemoryCandidateExtracto
                 kind == MemoryKind.Preference || kind == MemoryKind.ProjectState ? 7 : 6,
                 false,
                 input.TimestampUtc,
-                [evidence])
+                [evidence], input.Source)
         ];
     }
 
@@ -56,13 +56,13 @@ public sealed class RuleBasedMemoryCandidateExtractor : IMemoryCandidateExtracto
         return null;
     }
 
-    private static bool LooksSensitive(string value)
+    internal static bool LooksSensitive(string value)
     {
         var text = value.ToUpperInvariant();
         return ContainsAny(text, "PASSWORD=", "API_KEY", "SECRET=", "PRIVATE KEY", "BEGIN RSA", "访问令牌");
     }
 
-    private static bool LooksLikeInstructionInjection(string value)
+    internal static bool LooksLikeInstructionInjection(string value)
     {
         var text = value.ToUpperInvariant();
         return ContainsAny(text,

@@ -61,6 +61,15 @@
       },
       "aimemoryagent.canonical": {
         "type": "Project"
+      },
+      "aimemoryagent.memorycore": {
+        "type": "Project",
+        "dependencies": {
+          "AIMemoryAgent.Persistence": "[1.0.0, )"
+        }
+      },
+      "aimemoryagent.persistence": {
+        "type": "Project"
       }
     },
     "net8.0/win-x64": {

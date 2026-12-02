@@ -2,6 +2,9 @@
   "version": 1,
   "dependencies": {
     "net8.0": {
+      "aimemoryagent.access": {
+        "type": "Project"
+      },
       "aimemoryagent.canonical": {
         "type": "Project"
       },
